@@ -664,6 +664,30 @@ async def forensics_search(request: Request):
     except Exception:  # noqa: BLE001
         return JSONResponse({"detail": "base momentanément indisponible"}, status_code=503)
 
+    # A batch accepted seconds ago may still be in the durable intake queue
+    # (materialised within the contract's 5 s budget).  Wait briefly while any
+    # intake row is pending instead of reporting an empty result too early.
+    if not items and kind == "uuid":
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            try:
+                async with app.state.db.connection(timeout=2) as conn:
+                    cur = await conn.execute(
+                        "SELECT EXISTS (SELECT 1 FROM intake_batches WHERE state = 'pending')"
+                    )
+                    (pending,) = await cur.fetchone()
+            except Exception:  # noqa: BLE001 - legacy DB without intake table
+                break
+            if not pending:
+                break
+            await asyncio.sleep(0.03)
+            try:
+                items, total = await _hot_search(app, kind, query, limit, offset)
+            except Exception:  # noqa: BLE001
+                break
+            if items:
+                break
+
     if total > FORENSIC_TOTAL_MAX:
         return await _deny(
             app, action="forensic_denied", reason_kind="export",

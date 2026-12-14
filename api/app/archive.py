@@ -18,6 +18,7 @@ import asyncio
 import hashlib
 import io
 import json
+import struct
 import zlib
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -55,6 +56,79 @@ def _unpack_archive_bytes(raw: bytes) -> bytes:
         return zstandard.ZstdDecompressor().decompress(raw, max_output_size=64 * 1024 * 1024)
     except Exception:  # noqa: BLE001 - fall back to the legacy zlib format
         return zlib.decompress(raw)
+
+
+INTAKE_FRAGMENT_COUNT = 8  # 3 batch fragments + 4 manifest fragments + private
+
+
+def pack_intake_payload(archive: "PreparedArchive") -> bytes:
+    """Compress the sanitised archive fragments for durable intake.
+
+    The bytes stored in ``intake_batches.payload`` already contain masked text,
+    pseudonymised identifiers and AES-GCM private envelopes only: nothing here
+    is clear PII or a clear secret, so storing it is allowed by the contract
+    ("masquer avant tout stockage").  zstd level 1 is ~1 ms for a 500-event
+    batch and keeps the Hot WAL insert small.  The events COPY block is not
+    stored: the materialiser rebuilds it from these exact archive events, so a
+    500-event batch costs one payload, not two.
+    """
+    parts = (
+        archive.batch_head,
+        archive.batch_mid,
+        archive.batch_tail,
+        archive.manifest_a,
+        archive.manifest_b,
+        archive.manifest_c,
+        archive.manifest_d,
+        archive.private,
+    )
+    packed = bytearray()
+    for part in parts:
+        packed += struct.pack(">I", len(part))
+        packed += part
+    raw = bytes(packed)
+    try:
+        import zstandard
+
+        return zstandard.ZstdCompressor(level=1).compress(raw)
+    except ImportError:  # pragma: no cover - zstandard is vendored in the image
+        return zlib.compress(raw, 3)
+
+
+def unpack_intake_payload(batch_id: str, blob: bytes) -> PreparedArchive:
+    """Inverse of :func:`pack_intake_payload`; runs in the pipeline process."""
+    try:
+        import zstandard
+
+        raw = zstandard.ZstdDecompressor().decompress(
+            bytes(blob), max_output_size=64 * 1024 * 1024
+        )
+    except Exception:  # noqa: BLE001 - legacy zlib fallback
+        raw = zlib.decompress(bytes(blob))
+    parts: list[bytes] = []
+    offset = 0
+    for _ in range(INTAKE_FRAGMENT_COUNT):
+        if offset + 4 > len(raw):
+            raise ValueError("intake payload truncated")
+        (length,) = struct.unpack_from(">I", raw, offset)
+        offset += 4
+        parts.append(raw[offset:offset + length])
+        offset += length
+    if offset != len(raw):
+        raise ValueError("intake payload has trailing bytes")
+    archive = PreparedArchive(
+        batch_id=batch_id,
+        object_key=archive_object_key(batch_id),
+        batch_head=parts[0],
+        batch_mid=parts[1],
+        batch_tail=parts[2],
+        manifest_a=parts[3],
+        manifest_b=parts[4],
+        manifest_c=parts[5],
+        manifest_d=parts[6],
+        private=parts[7],
+    )
+    return archive
 
 
 @dataclass(slots=True)
@@ -338,13 +412,26 @@ def _build_due_batches(
         jobs = jobs_by_batch.get(batch_id) or []
         if blob is None or not jobs:
             continue
-        raw = bytes(blob[2])
+        if blob[2] is None:
+            # New outbox rows carry no duplicated bytes: rebuild the exact
+            # WORM object from the intake fragments + custody chain hashes and
+            # verify it against the SHA-256 recorded in custody.
+            payload = blob[8]
+            if payload is None:
+                continue
+            archive = unpack_intake_payload(batch_id, bytes(payload))
+            data, sha = archive.finalize(blob[6], blob[7])
+            if sha != blob[3] or len(data) != int(blob[4]):
+                continue
+        else:
+            raw = bytes(blob[2])
+            data = _unpack_archive_bytes(raw) if blob[5] else raw
         batches.append(
             {
                 "batch_id": batch_id,
                 "jobs": jobs,
                 "key": blob[1],
-                "data": _unpack_archive_bytes(raw) if blob[5] else raw,
+                "data": data,
                 "sha256": blob[3],
                 "size": int(blob[4]),
             }
@@ -424,9 +511,13 @@ class ArchiveWorker:
                 )
                 job_rows = await cur.fetchall()
                 cur = await conn.execute(
-                    "SELECT batch_id::text, object_key, object_bytes, archive_sha256, "
-                    "       size_bytes, compressed FROM archive_pending "
-                    "WHERE batch_id = ANY(%s::uuid[])",
+                    "SELECT p.batch_id::text, p.object_key, p.object_bytes, p.archive_sha256, "
+                    "       p.size_bytes, p.compressed, c.previous_hash, c.current_hash, "
+                    "       i.payload "
+                    "FROM archive_pending p "
+                    "JOIN custody c ON c.batch_id = p.batch_id "
+                    "LEFT JOIN intake_batches i ON i.batch_id = p.batch_id "
+                    "WHERE p.batch_id = ANY(%s::uuid[])",
                     (batch_ids,),
                 )
                 blob_rows = {row[0]: row for row in await cur.fetchall()}
@@ -537,6 +628,16 @@ class ArchiveWorker:
                             "DELETE FROM archive_pending p WHERE p.batch_id = ANY(%s::uuid[]) "
                             "AND NOT EXISTS (SELECT 1 FROM replication_jobs j "
                             "                WHERE j.batch_id = p.batch_id AND j.status = 'pending')",
+                            (pending_batches,),
+                        )
+                        # Free the intake payload once all three nodes hold the
+                        # rebuilt WORM object; the row itself stays forever as
+                        # the replay registry.
+                        await conn.execute(
+                            "UPDATE intake_batches i SET payload = NULL, leaves_bytes = NULL "
+                            "WHERE i.batch_id = ANY(%s::uuid[]) AND i.payload IS NOT NULL "
+                            "AND NOT EXISTS (SELECT 1 FROM replication_jobs j "
+                            "                WHERE j.batch_id = i.batch_id AND j.status = 'pending')",
                             (pending_batches,),
                         )
         except Exception:  # noqa: BLE001 - objects are there; a retry will re-mark them

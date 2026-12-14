@@ -13,9 +13,14 @@ verifier state are shared by every request, as the contract expects.
 from __future__ import annotations
 
 import asyncio
+import logging
+import os
+import subprocess
+import sys
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
@@ -46,8 +51,57 @@ from .metrics import init_metrics, metrics
 from .writer import CommitWriter
 
 
+logger = logging.getLogger("hk.main")
+
+
 def _iso_now() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _spawn_pipeline() -> subprocess.Popen:
+    """Start the durable-intake materialiser as a child process of the API."""
+    root = str(Path(__file__).resolve().parent.parent)
+    env = os.environ.copy()
+    env["PYTHONUNBUFFERED"] = "1"
+    return subprocess.Popen(
+        [sys.executable, "-m", "app.pipeline"],
+        cwd=root,
+        env=env,
+    )
+
+
+async def _pipeline_supervisor(app: FastAPI) -> None:
+    """Restart the materialiser if it ever exits unexpectedly."""
+    while True:
+        proc = getattr(app.state, "pipeline_proc", None)
+        if proc is not None and proc.poll() is not None:
+            code = proc.returncode
+            logger.warning("pipeline process exited (%s); restarting", code)
+            await asyncio.sleep(0.5)
+            if getattr(app.state, "pipeline_stopping", False):
+                return
+            try:
+                app.state.pipeline_proc = _spawn_pipeline()
+            except Exception as exc:  # noqa: BLE001
+                logger.error("pipeline restart failed: %s", type(exc).__name__)
+        await asyncio.sleep(1.0)
+
+
+def _stop_pipeline(app: FastAPI) -> None:
+    app.state.pipeline_stopping = True
+    proc = getattr(app.state, "pipeline_proc", None)
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=3)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 async def _wait_for_database(app: FastAPI, attempts: int = 90) -> None:
@@ -141,6 +195,10 @@ async def lifespan(app: FastAPI):
     # a pool connection while waiting for the commit.
     app.state.writer = CommitWriter(settings.db_dsn)
     await app.state.writer.start()
+    # Separate process materialising intake rows into custody/events/archive
+    # within the contract's 5 s budget; shares the container's CPU budget.
+    app.state.pipeline_stopping = False
+    app.state.pipeline_proc = _spawn_pipeline()
 
     app.state.minio = {
         node: Minio(
@@ -182,6 +240,7 @@ async def lifespan(app: FastAPI):
         asyncio.create_task(app.state.archive_worker.run(), name="archive-worker"),
         asyncio.create_task(app.state.verifier.run_forever(), name="integrity-verifier"),
         asyncio.create_task(retention_loop(app), name="retention-cleanup"),
+        asyncio.create_task(_pipeline_supervisor(app), name="pipeline-supervisor"),
     ]
 
     # The ingest path allocates hundreds of thousands of short-lived objects per
@@ -204,6 +263,7 @@ async def lifespan(app: FastAPI):
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         await app.state.archive_worker.stop()
+        _stop_pipeline(app)
         await app.state.writer.stop()
         if isinstance(app.state.db, AsyncConnectionPool):
             await app.state.db.close()

@@ -1,23 +1,20 @@
-"""Single-writer group commit for the Hot path.
+"""Single-writer durable intake + refusal log for the Hot path.
 
-Every accepted batch and every refusal row is persisted by one dedicated
-PostgreSQL connection.  Request handlers do the parallel CPU work (validation,
-redaction, encryption, archive serialization, COPY-text formatting) and enqueue
-a self-contained item.  The writer drains what is queued and commits it as one
-transaction:
+The request path validates the seven checks, masks every secret, pseudonymises
+every identifier, encrypts personal data and serialises the prebuilt archive
+fragments and events COPY block.  It then enqueues one self-contained intake
+row.  A single dedicated PostgreSQL connection group-commits the queued intake
+rows (and refusal rows) in ONE transaction:
 
-* the custody advisory lock is taken once, then replay is decided against the
-  authoritative committed chain;
-* custody hashes are computed in queue order, then archive objects are
-  finalized and compressed in a small thread pool (hashlib/zstd release the
-  GIL, so this uses the container's second core and keeps the event loop free);
-* one COPY stream carries every event row of the group;
-* custody links, archive outbox blobs and replication jobs are inserted with
-  three bulk statements instead of one round trip per batch;
-* one COMMIT, hence one fsync for every batch and refusal in the group.
+* ``INSERT INTO intake_batches ... ON CONFLICT (batch_id) DO NOTHING RETURNING
+  batch_id`` decides replay authoritatively with the primary key; no read is
+  needed before the write;
+* one COMMIT means one fsync for every batch and refusal in the group.
 
-Because this connection is the only writer of ``custody``, the chain head can be
-cached in memory and read back from the database on every (re)connection.
+The 202 is returned once that row is durable.  A separate process
+(``app.pipeline``) materialises, within the contract's 5 s budget, the custody
+link, the events rows, the archive outbox bytes and the replication jobs from
+the already-sanitised payload stored in the intake row.
 """
 
 from __future__ import annotations
@@ -26,7 +23,6 @@ import asyncio
 import logging
 import uuid
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -35,25 +31,12 @@ from psycopg import AsyncConnection
 from psycopg import InterfaceError as PgInterfaceError
 from psycopg import OperationalError as PgOperationalError
 
-from . import hklib
-from .archive import PreparedArchive
 from .config import (
-    CUSTODY_LOCK_ID,
     WRITER_GROUP_DELAY_MS,
     WRITER_MAX_GROUP_BATCHES,
     WRITER_MAX_GROUP_EVENTS,
 )
-from .db import (
-    GENESIS,
-    fetch_custody_head,
-    fetch_existing_batches,
-    insert_archive_pending_bulk,
-    insert_custody_bulk,
-    insert_events_copy,
-    insert_rejections_bulk,
-    insert_replication_jobs_bulk,
-    pack_archive_bytes,
-)
+from .db import insert_rejections_bulk
 
 MAX_GROUP_ITEMS = 256
 MAX_GROUP_BATCHES = max(1, WRITER_MAX_GROUP_BATCHES)
@@ -83,10 +66,10 @@ class AcceptedBatch:
     pow_difficulty: int
     required_difficulty: int
     leaves_bytes: bytes
-    copy_block: bytes
-    archive: PreparedArchive
+    payload: bytes
     future: asyncio.Future | None = None
     replay: bool = False
+    enqueued_at: float = 0.0
 
 
 @dataclass(slots=True)
@@ -98,13 +81,27 @@ class RejectionRecord:
     future: asyncio.Future | None = None
 
 
-def _finalize_storage(
-    archive: PreparedArchive, previous: str, current: str
-) -> tuple[bytes, str, bytes, bool]:
-    """Hash + compress one archive object; runs in a worker thread."""
-    object_bytes, archive_sha = archive.finalize(previous, current)
-    packed, compressed = pack_archive_bytes(object_bytes)
-    return object_bytes, archive_sha, packed, compressed
+INTAKE_ROW_SQL = (
+    "(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+)
+
+
+def _intake_params(item: AcceptedBatch) -> tuple:
+    return (
+        item.batch_id,
+        item.received_at,
+        item.source_module,
+        item.key_fingerprint,
+        item.created_at_raw,
+        item.payload_hash,
+        item.merkle_root,
+        item.event_count,
+        item.pow_nonce,
+        item.pow_difficulty,
+        item.required_difficulty,
+        item.leaves_bytes,
+        item.payload,
+    )
 
 
 class CommitWriter:
@@ -115,18 +112,13 @@ class CommitWriter:
         self._task: asyncio.Task | None = None
         self._ready: asyncio.Event | None = None
         self._conn: AsyncConnection | None = None
-        self._head: str = GENESIS
         self._stopping = False
-        # Two workers match the 1.5 vCPU budget without oversubscribing the
-        # event loop; the work is mostly hashlib/zlib, which release the GIL.
-        self._pool: ThreadPoolExecutor | None = None
 
     # --- lifecycle -----------------------------------------------------------
 
     async def start(self) -> None:
         self._ready = asyncio.Event()
-        self._pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="hk-finalize")
-        self._task = asyncio.create_task(self._run(), name="commit-writer")
+        self._task = asyncio.create_task(self._run(), name="intake-writer")
         await self._ready.wait()
 
     async def stop(self) -> None:
@@ -137,10 +129,6 @@ class CommitWriter:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
         self._fail_pending(WriterStopped("writer stopped"))
-        pool = self._pool
-        self._pool = None
-        if pool is not None:
-            pool.shutdown(wait=False, cancel_futures=True)
         conn = self._conn
         self._conn = None
         if conn is not None:
@@ -152,11 +140,14 @@ class CommitWriter:
     # --- submission ----------------------------------------------------------
 
     async def submit_batch(self, item: AcceptedBatch) -> str:
-        """Enqueue an accepted batch and wait until it is committed."""
+        """Enqueue an accepted batch and wait until its intake row is durable."""
         if self._stopping:
             raise WriterStopped("writer stopped")
+        import time as _time
+
         future: asyncio.Future = asyncio.get_running_loop().create_future()
         item.future = future
+        item.enqueued_at = _time.perf_counter()
         await self._queue.put(item)
         return await future
 
@@ -168,13 +159,7 @@ class CommitWriter:
         cause: str,
         http_code: int,
     ) -> asyncio.Future:
-        """Enqueue a refusal row; the returned future resolves once committed.
-
-        Refusals are never awaited on the response path: the caller attaches a
-        callback that increments ``hk_rejections_total`` only when the row is
-        really committed, so the D dashboard's API-vs-DB comparison stays exact
-        even under a 50k events/s wall of invalid PoW.
-        """
+        """Enqueue a refusal row; the returned future resolves once committed."""
         future: asyncio.Future = asyncio.get_running_loop().create_future()
         item = RejectionRecord(
             batch_id=batch_id,
@@ -239,8 +224,7 @@ class CommitWriter:
         conn = await AsyncConnection.connect(
             self.dsn, autocommit=True, connect_timeout=5
         )
-        await conn.execute("SET application_name = 'hk-commit-writer'")
-        self._head = await fetch_custody_head(conn)
+        await conn.execute("SET application_name = 'hk-intake-writer'")
         self._conn = conn
 
     async def _collect_group(self) -> list[Any]:
@@ -292,10 +276,9 @@ class CommitWriter:
         except Exception as exc:  # noqa: BLE001 - isolate a failed group
             first_error = exc
             logger.warning(
-                "commit group failed (%d items): %s", len(group), type(exc).__name__
+                "intake group failed (%d items): %s", len(group), type(exc).__name__
             )
-        broken = self._connection_broken(first_error)
-        if broken:
+        if self._connection_broken(first_error):
             try:
                 await self._connect()
             except Exception as reconnect_error:  # noqa: BLE001
@@ -306,8 +289,6 @@ class CommitWriter:
         if len(group) == 1:
             self._fail_item(group[0], first_error)
             return
-        # Retry one item per transaction so a single bad row cannot take a
-        # whole group down; each retry re-runs the replay pre-check.
         for item in group:
             try:
                 await self._commit_group([item])
@@ -328,6 +309,9 @@ class CommitWriter:
         return isinstance(exc, (PgOperationalError, PgInterfaceError))
 
     async def _commit_group(self, group: list[Any]) -> None:
+        import time as _time
+
+        started = _time.perf_counter()
         conn = self._conn
         if conn is None or conn.closed:
             await self._connect()
@@ -335,97 +319,23 @@ class CommitWriter:
         assert conn is not None
         accepted = [item for item in group if isinstance(item, AcceptedBatch)]
         rejections = [item for item in group if isinstance(item, RejectionRecord)]
-        previous = self._head
+        inserted: set[str] = set()
+        sql_started = started
         async with conn.transaction():
             if accepted:
-                # The xact lock makes replay/reject decisions authoritative
-                # against any external writer and keeps custody.seq in chain
-                # order.  Replay is checked before paying for archive bytes.
-                await conn.execute(
-                    "SELECT pg_advisory_xact_lock(%s)", (CUSTODY_LOCK_ID,)
+                sql = (
+                    "INSERT INTO intake_batches "
+                    "(batch_id, received_at, source_module, key_fingerprint, "
+                    "created_at_raw, payload_hash, merkle_root, event_count, "
+                    "pow_nonce, pow_difficulty, required_difficulty, leaves_bytes, payload) "
+                    "VALUES " + ",".join([INTAKE_ROW_SQL] * len(accepted)) + " "
+                    "ON CONFLICT (batch_id) DO NOTHING RETURNING batch_id::text"
                 )
-                existing = await fetch_existing_batches(
-                    conn, (item.batch_id for item in accepted)
-                )
-                local: set[uuid.UUID] = set()
-                live: list[AcceptedBatch] = []
-                for item in accepted:
-                    if item.batch_id in existing or item.batch_id in local:
-                        item.replay = True
-                    else:
-                        item.replay = False
-                        local.add(item.batch_id)
-                        live.append(item)
-
-                chains: list[tuple[AcceptedBatch, str, str]] = []
-                for item in live:
-                    current = hklib.custody_hash(
-                        previous,
-                        item.batch_id_text,
-                        item.payload_hash,
-                        item.merkle_root,
-                        item.created_at_raw,
-                        item.source_module,
-                        item.pow_nonce,
-                        item.pow_difficulty,
-                    )
-                    chains.append((item, previous, current))
-                    previous = current
-
-                if chains:
-                    loop = asyncio.get_running_loop()
-                    pool = self._pool
-                    if pool is None:
-                        raise WriterStopped("writer stopped")
-                    prepared = await asyncio.gather(
-                        *(
-                            loop.run_in_executor(
-                                pool, _finalize_storage, item.archive, prev, cur
-                            )
-                            for item, prev, cur in chains
-                        )
-                    )
-                    await insert_events_copy(
-                        conn, b"".join(item.copy_block for item in live)
-                    )
-                    custody_values: list[dict[str, Any]] = []
-                    archive_rows: list[tuple] = []
-                    for (item, prev, cur), result in zip(chains, prepared):
-                        object_bytes, archive_sha, packed, compressed = result
-                        custody_values.append({
-                            "batch_id": item.batch_id,
-                            "source_module": item.source_module,
-                            "key_fingerprint": item.key_fingerprint,
-                            "created_at": item.created_at_raw,
-                            "received_at": item.received_at,
-                            "event_count": item.event_count,
-                            "payload_hash": item.payload_hash,
-                            "merkle_root": item.merkle_root,
-                            "previous_hash": prev,
-                            "current_hash": cur,
-                            "pow_nonce": item.pow_nonce,
-                            "pow_difficulty": item.pow_difficulty,
-                            "required_difficulty": item.required_difficulty,
-                            "archive_sha256": archive_sha,
-                            "archive_size": len(object_bytes),
-                            "leaves_bytes": item.leaves_bytes,
-                        })
-                        archive_rows.append((
-                            item.batch_id,
-                            item.archive.object_key,
-                            packed,
-                            archive_sha,
-                            len(object_bytes),
-                            item.received_at,
-                            compressed,
-                        ))
-                    await insert_custody_bulk(conn, custody_values)
-                    await insert_archive_pending_bulk(conn, archive_rows)
-                    await insert_replication_jobs_bulk(
-                        conn,
-                        [item.batch_id for item in live],
-                        live[0].received_at,
-                    )
+                params = [
+                    value for item in accepted for value in _intake_params(item)
+                ]
+                cur = await conn.execute(sql, params)
+                inserted = {row[0] for row in await cur.fetchall()}
             if rejections:
                 await insert_rejections_bulk(
                     conn,
@@ -439,14 +349,34 @@ class CommitWriter:
                         for item in rejections
                     ],
                 )
-        # The transaction committed: publish the new chain head and outcomes.
-        self._head = previous
+            sql_ms = (_time.perf_counter() - sql_started) * 1000.0
+        # The transaction committed: publish the outcomes.
+        commit_ms = (_time.perf_counter() - sql_started) * 1000.0 - sql_ms
+        queue_ms = (
+            (sql_started - min(item.enqueued_at for item in accepted)) * 1000.0
+            if accepted else 0.0
+        )
         for item in accepted:
+            item.replay = item.batch_id_text not in inserted
             future = item.future
             if future is not None and not future.done():
                 future.set_result("replay" if item.replay else "accepted")
         for item in rejections:
             self._resolve_rejection(item, True)
+        elapsed = (_time.perf_counter() - started) * 1000.0
+        if elapsed > 25.0:
+            logger.warning(
+                "intake commit: total=%.1f ms queue=%.1f sql=%.1f commit=%.1f "
+                "group=%d accepted=%d rejections=%d bytes=%d",
+                elapsed,
+                queue_ms,
+                sql_ms,
+                commit_ms,
+                len(group),
+                len(accepted),
+                len(rejections),
+                sum(len(item.payload) + len(item.leaves_bytes) for item in accepted),
+            )
 
     # --- completion helpers --------------------------------------------------
 

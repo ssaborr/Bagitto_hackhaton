@@ -59,6 +59,13 @@ WRITER_MAX_GROUP_BATCHES = _env_int("HK_WRITER_MAX_GROUP_BATCHES", 4)
 WRITER_MAX_GROUP_EVENTS = _env_int("HK_WRITER_MAX_GROUP_EVENTS", 2_000)
 WRITER_GROUP_DELAY_MS = _env_int("HK_WRITER_GROUP_DELAY_MS", 0)
 
+# Durable-intake materialiser.  It runs in its own process so its archive
+# hashing/compression never blocks the request event loop.
+PIPELINE_MAX_BATCHES = _env_int("HK_PIPELINE_MAX_BATCHES", 32)
+PIPELINE_POLL_SECONDS = max(
+    0.01, _env_int("HK_PIPELINE_POLL_MS", 200) / 1000.0
+)
+
 
 @dataclass(frozen=True)
 class Settings:

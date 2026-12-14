@@ -13,6 +13,7 @@ dashboard compares API counters with database rows.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import time
 import zlib
@@ -24,7 +25,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 from . import hklib
-from .archive import prepare_archive_object
+from .archive import pack_intake_payload, prepare_archive_object
 from .config import (
     CLOCK_SKEW_SECONDS,
     MAX_BODY_BYTES,
@@ -42,7 +43,7 @@ from .crypto import (
     pseudonym,
     redact_text_fast,
 )
-from .db import copy_field, record_rejection, sender_pseudonym, utcnow
+from .db import record_rejection, sender_pseudonym, utcnow
 from .fastjson import (
     archive_event_bytes_raw,
     event_bytes,
@@ -339,7 +340,6 @@ async def ingest_batch(request: Request):
     # --- accepted path: minimise, pseudonymise, redact, encrypt, serialize ----
     received_at = utcnow()
     batch_id_text = str(parsed.batch_id)
-    received_text = str(received_at)
     leaves_bytes = [hashlib.sha256(item).digest() for item in canonical_logs]
     leaves = [leaf.hex() for leaf in leaves_bytes]
     leaves_packed = b"".join(leaves_bytes)
@@ -367,7 +367,6 @@ async def ingest_batch(request: Request):
     # subject at the end of the loop.  The masked action/free-text stay in the
     # clear archive event (redaction happens before any storage).
     private_by_subject: dict[str, list[list[Any]]] = {}
-    copy_lines: list[str] = []
     archive_events: list[bytes] = []
     for index, event in enumerate(parsed.logs):
         raw_subject = event["subject_id"]
@@ -400,22 +399,10 @@ async def ingest_batch(request: Request):
         )
 
         log_id_text = str(parsed.log_ids[index])
-        leaf_hash = leaves[index]
         source_node = event["source_node"]
         source_type = event["source_type"]
         event_type = event["event_type"]
         timestamp = event["timestamp"]
-        # Prebuild the PostgreSQL text COPY line.  This replaces 500 per-row
-        # psycopg adaptations in the writer; only client-controlled fields
-        # need text escaping, everything else is UUID/hex/ISO/integer.
-        copy_lines.append(
-            f"{received_text}\t{log_id_text}\t{batch_id_text}"
-            f"\t{timestamp}\t{source_type}"
-            f"\t{copy_field(source_node)}\t{src_pseudo}\t{dst_pseudo}"
-            f"\t{subject_pseudo}\t{actor_pseudo}\t{copy_field(masked_action)}"
-            f"\t{event['status']}\t{event_type}"
-            f"\t{copy_field(masked_text)}\t{index}\t{leaf_hash}\n"
-        )
         archive_events.append(
             archive_event_bytes_raw(
                 log_id=log_id_text,
@@ -453,7 +440,6 @@ async def ingest_batch(request: Request):
         )
     private_json = b"{" + b",".join(private_parts) + b"}"
 
-    copy_block = "".join(copy_lines).encode("utf-8")
     lap("prepare")
 
     prepared = prepare_archive_object(
@@ -478,6 +464,12 @@ async def ingest_batch(request: Request):
     writer = getattr(app.state, "writer", None)
     if writer is None:
         return JSONResponse({"detail": "base momentanément indisponible"}, status_code=503)
+    # Pack the already-sanitised fragments (masked text, pseudonyms, AES-GCM
+    # envelopes only) into one zstd blob.  Compression releases the GIL, so it
+    # runs in the default executor and never blocks the event loop.
+    payload_blob = await asyncio.get_running_loop().run_in_executor(
+        None, pack_intake_payload, prepared
+    )
     item = AcceptedBatch(
         batch_id=parsed.batch_id,
         batch_id_text=batch_id_text,
@@ -492,8 +484,7 @@ async def ingest_batch(request: Request):
         pow_difficulty=parsed.pow_difficulty,
         required_difficulty=required,
         leaves_bytes=leaves_packed,
-        copy_block=copy_block,
-        archive=prepared,
+        payload=payload_blob,
     )
     try:
         outcome = await writer.submit_batch(item)
