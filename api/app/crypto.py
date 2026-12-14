@@ -15,6 +15,7 @@ import hashlib
 import hmac
 import os
 import re
+import time
 from functools import lru_cache
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -259,6 +260,27 @@ async def load_subject_keys(
     return result
 
 
+_KEY_CACHE_TTL_SECONDS = 30.0
+_key_cache: dict[str, tuple[float, bytes | None]] = {}
+
+
+def invalidate_subject_key_cache(subject_pseudo: str | None = None) -> None:
+    """Forget cached data keys after an erasure (or for the whole process)."""
+    if subject_pseudo is None:
+        _key_cache.clear()
+    else:
+        _key_cache.pop(subject_pseudo, None)
+
+
+def _cached_subject_keys(pseudos: set[str], now: float) -> dict[str, bytes | None]:
+    result: dict[str, bytes | None] = {}
+    for pseudo in pseudos:
+        entry = _key_cache.get(pseudo)
+        if entry is not None and entry[0] > now:
+            result[pseudo] = entry[1]
+    return result
+
+
 async def load_or_create_subject_keys(
     conn, settings: Settings, pseudos: set[str]
 ) -> dict[str, bytes | None]:
@@ -266,21 +288,28 @@ async def load_or_create_subject_keys(
 
     Existing keys are never replaced.  A destroyed subject (NULL wrapped_key)
     stays destroyed: new events for that subject remain unreadable by design.
+    Valid keys and destroyed markers are cached briefly because a load batch
+    repeats the same ~80 subjects; erasure invalidates the cache explicitly.
     """
     if not pseudos:
         return {}
-    ordered = sorted(pseudos)
+    now = time.monotonic()
+    result = _cached_subject_keys(pseudos, now)
+    requested = sorted(pseudos - result.keys())
+    if not requested:
+        return result
+
     cur = await conn.execute(
         "SELECT subject_pseudo, wrapped_key, destroyed_at "
         "FROM subject_keys WHERE subject_pseudo = ANY(%s)",
-        (ordered,),
+        (requested,),
     )
     rows = await cur.fetchall()
     existing: dict[str, tuple[bytes | None, object]] = {}
     for pseudo, wrapped, destroyed_at in rows:
         existing[pseudo] = (bytes(wrapped) if wrapped is not None else None, destroyed_at)
 
-    missing = [p for p in ordered if p not in existing]
+    missing = [p for p in requested if p not in existing]
     if missing:
         values = []
         params: list[object] = []
@@ -301,16 +330,18 @@ async def load_or_create_subject_keys(
         for pseudo, wrapped, destroyed_at in rows:
             existing[pseudo] = (bytes(wrapped) if wrapped is not None else None, destroyed_at)
 
-    result: dict[str, bytes | None] = {}
-    for pseudo in ordered:
+    expires = now + _KEY_CACHE_TTL_SECONDS
+    for pseudo in requested:
         wrapped, destroyed_at = existing.get(pseudo, (None, None))
         if wrapped is None or destroyed_at is not None:
-            result[pseudo] = None
-            continue
-        try:
-            result[pseudo] = unwrap_data_key(settings.master_bytes, wrapped, pseudo)
-        except Exception:  # noqa: BLE001 - wrong master key means unreadable, not a crash
-            result[pseudo] = None
+            value: bytes | None = None
+        else:
+            try:
+                value = unwrap_data_key(settings.master_bytes, wrapped, pseudo)
+            except Exception:  # noqa: BLE001 - wrong master key means unreadable, not a crash
+                value = None
+        result[pseudo] = value
+        _key_cache[pseudo] = (expires, value)
     return result
 
 

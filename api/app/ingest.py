@@ -195,13 +195,8 @@ async def _refuse(
     )
 
 
-async def _batch_exists(app, batch_id: uuid.UUID) -> bool:
-    try:
-        async with app.state.db.connection(timeout=2) as conn:
-            cur = await conn.execute("SELECT 1 FROM custody WHERE batch_id = %s", (str(batch_id),))
-            return (await cur.fetchone()) is not None
-    except Exception:  # noqa: BLE001 - the chain transaction re-checks under its lock
-        return False
+class _Replay(Exception):
+    """A batch already exists; raise to roll back the current transaction."""
 
 
 @router.post("/ingest/batch")
@@ -320,16 +315,9 @@ async def ingest_batch(request: Request):
 
     lap("clock")
 
-    # 7. Replay.  A preliminary read is only an optimisation; the authoritative
-    #    check happens again under the custody advisory lock below.
-    if await _batch_exists(app, parsed.batch_id):
-        return await _refuse(
-            app, request, cause="replay", code=409,
-            batch_id=str(parsed.batch_id), source_module=parsed.source_module,
-            detail="lot déjà accepté",
-        )
-
-    lap("replay_check")
+    # 7. Replay is decided authoritatively under the custody lock below.  Doing
+    #    no preliminary read saves a full database round-trip on every accepted
+    #    batch; a duplicate rolls back its COPY instead of leaving any trace.
 
     # --- accepted path: minimise, pseudonymise, redact, encrypt, chain ---------
     received_at = utcnow()
@@ -448,13 +436,17 @@ async def ingest_batch(request: Request):
             lap("db_pool_wait")
             async with conn.transaction():
                 lap("db_tx_begin")
+                # COPY first: rows stay invisible until commit, and the
+                # serialised chain section shrinks by the bulk-insert time.
+                await insert_events_bulk(conn, event_rows)
+                lap("db_events")
                 await conn.execute("SELECT pg_advisory_xact_lock(%s)", (CUSTODY_LOCK_ID,))
                 lap("db_lock")
                 cur = await conn.execute(
                     "SELECT 1 FROM custody WHERE batch_id = %s", (str(parsed.batch_id),)
                 )
                 if await cur.fetchone() is not None:
-                    replay = True
+                    raise _Replay
                 else:
                     cur = await conn.execute(
                         "SELECT current_hash FROM custody ORDER BY seq DESC LIMIT 1"
@@ -507,7 +499,6 @@ async def ingest_batch(request: Request):
                         "archive_size": len(object_bytes),
                         "leaves_bytes": leaves_packed,
                     })
-                    await insert_events_bulk(conn, event_rows)
                     await insert_archive_pending(
                         conn,
                         batch_id=parsed.batch_id,
@@ -519,7 +510,7 @@ async def ingest_batch(request: Request):
                     )
                     await insert_replication_jobs(conn, parsed.batch_id, received_at)
             lap("db_commit")
-    except UniqueViolation:
+    except (_Replay, UniqueViolation):
         replay = True
     except Exception:  # noqa: BLE001 - never leak SQL details to the client
         return JSONResponse({"detail": "base momentanément indisponible"}, status_code=503)

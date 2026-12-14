@@ -45,6 +45,7 @@ from .crypto import (
     constant_time_eq,
     data_key_reference,
     decrypt_private,
+    invalidate_subject_key_cache,
     key_reference,
     load_subject_keys,
     pseudonym,
@@ -917,6 +918,7 @@ async def privacy_erase(subject_id: str, request: Request):
         )
         return JSONResponse({"detail": "crypto-effacement indisponible"}, status_code=503)
 
+    invalidate_subject_key_cache(subject_pseudo)
     metrics.privacy_erasure.labels(result="success").inc()
     await audit(
         app.state.db,
