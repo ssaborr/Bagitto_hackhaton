@@ -15,6 +15,7 @@ import hashlib
 import hmac
 import os
 import re
+from functools import lru_cache
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
@@ -79,6 +80,15 @@ _KV_RE = re.compile(
     r"\s*([=:])\s*([^\s,;\[\]]{1,})"
 )
 
+# Cheap first pass: every regex above needs at least one of these literals
+# (case-insensitive).  A single compiled alternation scans the string once in
+# C, whereas 14 ``in`` tests scanned it 14 times per call.
+_FAST_MARKERS = (
+    "bearer", "basic", "pass", "pwd", "secret", "key", "session",
+    "cookie", "token", "auth", "://", "-----begin", "akia", "eyj",
+)
+_FAST_RE = re.compile("|".join(re.escape(marker) for marker in _FAST_MARKERS), re.IGNORECASE)
+
 
 def _kind_for(key: str) -> str:
     return _KIND_BY_KEY.get(key.lower(), "token")
@@ -105,6 +115,8 @@ def redact_text(value: str) -> tuple[str, dict[str, int]]:
     """Return (safe_text, counts) with secrets irreversibly replaced."""
     counts: dict[str, int] = {"token": 0, "password": 0, "cookie": 0, "key": 0}
     if not value:
+        return value, counts
+    if not _FAST_RE.search(value):
         return value, counts
 
     text, n = _PEM_RE.subn(MASK.format(kind="key"), value)
@@ -144,7 +156,18 @@ def redaction_counts_valid(counts: dict[str, int]) -> dict[str, int]:
 
 
 def pseudonym(settings: Settings, value: str, length: int = 16) -> str:
-    return hklib.pseudonym(settings.hmac_key, value, length)
+    return _pseudonym_cached(settings.hmac_key, value, length)
+
+
+@lru_cache(maxsize=16384)
+def _pseudonym_cached(hmac_key: bytes, value: str, length: int) -> str:
+    """Deterministic HMAC output, cached across batches.
+
+    IPs, actors and subjects repeat heavily over a run.  Recomputing the same
+    HMAC on every batch cost ~3 ms per batch; the cache is not sensitive (it
+    only stores one-way pseudonyms) and disappears with the process.
+    """
+    return hklib.pseudonym(hmac_key, value, length)
 
 
 def constant_time_eq(left: str | None, right: str) -> bool:
@@ -159,28 +182,42 @@ def _aad(log_id: str) -> bytes:
     return str(log_id).encode("utf-8")
 
 
+@lru_cache(maxsize=2048)
+def _gcm(key: bytes) -> AESGCM:
+    """Reuse AES-GCM contexts (Rust object, expands the key on construction).
+
+    Encryption is stateless for us: every call supplies a fresh 96-bit nonce.
+    """
+    return AESGCM(bytes(key))
+
+
 def wrap_data_key(master_key: bytes, data_key: bytes, subject_pseudo: str) -> bytes:
     nonce = os.urandom(12)
-    ciphertext = AESGCM(master_key).encrypt(nonce, data_key, subject_pseudo.encode("utf-8"))
+    ciphertext = _gcm(master_key).encrypt(nonce, data_key, subject_pseudo.encode("utf-8"))
     return nonce + ciphertext
 
 
-def unwrap_data_key(master_key: bytes, wrapped: bytes, subject_pseudo: str) -> bytes:
+@lru_cache(maxsize=4096)
+def _unwrap_cached(master_key: bytes, wrapped: bytes, subject_pseudo: str) -> bytes:
     nonce, ciphertext = wrapped[:12], wrapped[12:]
-    return AESGCM(master_key).decrypt(nonce, ciphertext, subject_pseudo.encode("utf-8"))
+    return _gcm(master_key).decrypt(nonce, ciphertext, subject_pseudo.encode("utf-8"))
+
+
+def unwrap_data_key(master_key: bytes, wrapped: bytes, subject_pseudo: str) -> bytes:
+    return _unwrap_cached(bytes(master_key), bytes(wrapped), subject_pseudo)
 
 
 def encrypt_private(data_key: bytes, log_id: str, payload: dict) -> tuple[bytes, bytes]:
     nonce = os.urandom(12)
     plaintext = hklib.canonical_json(payload)
-    ciphertext = AESGCM(data_key).encrypt(nonce, plaintext, _aad(log_id))
+    ciphertext = _gcm(data_key).encrypt(nonce, plaintext, _aad(log_id))
     return nonce, ciphertext
 
 
 def decrypt_private(data_key: bytes, log_id: str, nonce: bytes, ciphertext: bytes) -> dict:
     import json
 
-    plaintext = AESGCM(data_key).decrypt(bytes(nonce), bytes(ciphertext), _aad(log_id))
+    plaintext = _gcm(bytes(data_key)).decrypt(bytes(nonce), bytes(ciphertext), _aad(log_id))
     return json.loads(plaintext.decode("utf-8"))
 
 

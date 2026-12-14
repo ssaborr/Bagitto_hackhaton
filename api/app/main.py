@@ -22,6 +22,7 @@ from fastapi.responses import JSONResponse, Response
 from minio import Minio
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from psycopg_pool import AsyncConnectionPool
+from urllib3 import PoolManager, Timeout
 
 from .archive import (
     ArchiveWorker,
@@ -142,6 +143,13 @@ async def lifespan(app: FastAPI):
             access_key=settings.minio_user,
             secret_key=settings.minio_password,
             secure=False,
+            # Bounded sockets: a stopped node must never occupy a worker thread
+            # indefinitely.  Small archive objects make these limits generous.
+            http_client=PoolManager(
+                timeout=Timeout(connect=2.0, read=3.0),
+                maxsize=16,
+                retries=False,
+            ),
         )
         for node in NODES
     }

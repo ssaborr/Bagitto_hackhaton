@@ -145,9 +145,13 @@ async def _deny(
 
 # --- proof helpers -----------------------------------------------------------
 
-def _merkle_proof(leaves_hex: list[str] | None, index: int, leaf_hash: str, root: str) -> dict[str, Any]:
+def _merkle_proof(leaves_data: Any, index: int, leaf_hash: str, root: str) -> dict[str, Any]:
     try:
-        leaves = [bytes.fromhex(item) for item in (leaves_hex or [])]
+        if isinstance(leaves_data, (bytes, bytearray, memoryview)):
+            packed = bytes(leaves_data)
+            leaves = [packed[offset: offset + 32] for offset in range(0, len(packed), 32)]
+        else:
+            leaves = [bytes.fromhex(item) for item in (leaves_data or [])]
     except (TypeError, ValueError):
         leaves = []
     siblings: list[dict[str, str]] = []
@@ -235,7 +239,7 @@ HOT_COLUMNS = (
     "e.src_ip_pseudo, e.dst_ip_pseudo, e.subject_pseudo, e.actor_pseudo, "
     "e.action, e.status, e.event_type, e.content_masked, e.leaf_index, e.leaf_hash, "
     "c.seq, c.source_module, c.received_at, c.event_count, c.payload_hash, "
-    "c.merkle_root, c.merkle_leaves, c.previous_hash, c.current_hash, c.signature_valid, "
+    "c.merkle_root, c.merkle_leaves_bytes AS merkle_leaves, c.previous_hash, c.current_hash, c.signature_valid, "
     "c.integrity_status, c.storage, c.archive_sha256, c.pow_nonce, c.pow_difficulty, "
     "c.required_difficulty"
 )
@@ -301,7 +305,7 @@ async def _hot_search(app, kind: str, query: str, limit: int, offset: int) -> tu
 
 CUSTODY_COLUMNS = (
     "batch_id::text, source_module, received_at, event_count, payload_hash, "
-    "merkle_root, merkle_leaves, previous_hash, current_hash, signature_valid, "
+    "merkle_root, merkle_leaves_bytes AS merkle_leaves, previous_hash, current_hash, signature_valid, "
     "integrity_status, storage, archive_sha256, pow_nonce, pow_difficulty, "
     "required_difficulty"
 )
@@ -427,10 +431,20 @@ def _content(doc: dict[str, Any]) -> str:
     return hklib.canonical_json(doc).decode("utf-8")
 
 
-async def _hot_private_envelopes(app, items: list[dict[str, Any]]) -> dict[tuple[str, str], dict[str, Any]]:
+async def _private_envelopes(app, items: list[dict[str, Any]]) -> dict[tuple[str, str], dict[str, Any]]:
+    """Locate the AES-GCM envelope for Hot results.
+
+    Encrypted personal fields live once, in the WORM archive (the contract
+    requires archived personal data to be encrypted under the per-subject key).
+    The Hot table keeps only minimized pseudonyms, so a decryption reads the
+    archive object and checks its SHA-256 against ``custody.archive_sha256``
+    before trusting it.  Rows written by older versions are still found in the
+    legacy ``event_private`` table.
+    """
     pairs = [(item["batch_id"], item["log_id"]) for item in items]
     if not pairs:
         return {}
+    originals: dict[tuple[str, str], dict[str, Any]] = {}
     placeholders = ",".join(["(%s::uuid,%s::uuid)"] * len(pairs))
     params = [value for pair in pairs for value in pair]
     try:
@@ -442,11 +456,42 @@ async def _hot_private_envelopes(app, items: list[dict[str, Any]]) -> dict[tuple
             )
             rows = await cur.fetchall()
     except Exception:  # noqa: BLE001
-        return {}
-    return {
-        (row[0], row[1]): {"nonce": bytes(row[2]), "ciphertext": bytes(row[3])}
-        for row in rows
-    }
+        rows = []
+    for row in rows:
+        originals[(row[0], row[1])] = {"nonce": bytes(row[2]), "ciphertext": bytes(row[3])}
+
+    missing = sorted({item["batch_id"] for item in items if (item["batch_id"], item["log_id"]) not in originals})
+    if not missing:
+        return originals
+    semaphore = asyncio.Semaphore(6)
+
+    async def one(batch_id: str) -> dict[str, dict[str, Any]]:
+        async with semaphore:
+            loaded = await _archive_batch(app, batch_id)
+        if loaded is None:
+            return {}
+        _, envelope = loaded
+        found: dict[str, dict[str, Any]] = {}
+        for log in (envelope.get("batch") or {}).get("logs") or []:
+            private = log.get("private")
+            if not private:
+                continue
+            try:
+                found[str(log.get("log_id"))] = {
+                    "nonce": base64.b64decode(private.get("nonce") or ""),
+                    "ciphertext": base64.b64decode(private.get("ciphertext") or ""),
+                }
+            except Exception:  # noqa: BLE001
+                continue
+        return found
+
+    loaded_batches = await asyncio.gather(*(one(batch_id) for batch_id in missing), return_exceptions=True)
+    for batch_id, found in zip(missing, loaded_batches):
+        if not isinstance(found, dict):
+            continue
+        for log_id, envelope in found.items():
+            originals[(batch_id, log_id)] = envelope
+    return originals
 
 
 async def _subject_states(app, pseudos: set[str]) -> dict[str, bool]:
@@ -604,7 +649,7 @@ async def forensics_search(request: Request):
     envelopes: dict[tuple[str, str], dict[str, Any]] = {}
     hot_items = [item for item in items if item["source"] == "hot"]
     if hot_items:
-        envelopes = await _hot_private_envelopes(app, hot_items)
+        envelopes = await _private_envelopes(app, hot_items)
 
     keys: dict[str, bytes | None] = {}
     if granted:
@@ -729,6 +774,12 @@ async def forensics_search(request: Request):
 
     results = [item["response"] for item in items]
     first = results[0]
+    reason_counts: dict[str, int] = {}
+    for item in items:
+        reason = item.get("decryption_reason")
+        if reason:
+            reason_counts[reason] = reason_counts.get(reason, 0) + 1
+    aggregate_reason = max(reason_counts, key=reason_counts.get) if reason_counts else None
     return JSONResponse(
         {
             "query": query,
@@ -747,6 +798,7 @@ async def forensics_search(request: Request):
                 "requested": requested,
                 "granted": granted,
                 "decrypted": decrypted_any,
+                "reason": aggregate_reason,
             },
             "warnings": warnings,
         }
@@ -905,8 +957,6 @@ async def privacy_status(subject_id: str, request: Request):
     subject_pseudo = pseudonym(settings, subject_id, 16)
     erased = False
     destroyed_at = None
-    receipt_id = None
-    key_ref = None
     try:
         async with app.state.db.connection(timeout=3) as conn:
             cur = await conn.execute(
@@ -917,23 +967,16 @@ async def privacy_status(subject_id: str, request: Request):
             row = await cur.fetchone()
             if row is not None:
                 erased, destroyed_at = bool(row[0]), row[1]
-            cur = await conn.execute(
-                "SELECT id, key_ref FROM erasure_receipts "
-                "WHERE subject_pseudo = %s ORDER BY id DESC LIMIT 1",
-                (subject_pseudo,),
-            )
-            receipt = await cur.fetchone()
-            if receipt is not None:
-                receipt_id, key_ref = int(receipt[0]), receipt[1]
     except Exception:  # noqa: BLE001
         return JSONResponse({"detail": "base momentanément indisponible"}, status_code=503)
+    # Deliberately minimal: erasure state and date only.  The audit trail holds
+    # the consultable receipt (key reference, approvals, operator) without
+    # re-exposing key material or receipt internals here.
     return JSONResponse(
         {
             "subject_pseudo": subject_pseudo,
             "erased": erased,
             "destroyed_at": _iso(destroyed_at),
-            "receipt_id": receipt_id,
-            "key_ref": key_ref,
         }
     )
 

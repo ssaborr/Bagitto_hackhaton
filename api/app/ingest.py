@@ -17,6 +17,7 @@ from collections import deque
 from datetime import datetime, timezone
 from typing import Any
 
+import hashlib
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 from psycopg.errors import UniqueViolation
@@ -43,7 +44,6 @@ from .db import (
     insert_archive_pending,
     insert_custody,
     insert_events_bulk,
-    insert_private_bulk,
     insert_replication_jobs,
     record_rejection,
     utcnow,
@@ -149,6 +149,23 @@ def _meta(data: Any) -> tuple[str | None, str | None, list[Any] | None]:
     return batch_text, module_text, logs if isinstance(logs, list) else None
 
 
+def _verify_canonical(public_key, payload_bytes: bytes, signature_b64: str) -> bool:
+    import base64
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    try:
+        public_key.verify(
+            base64.b64decode(signature_b64, validate=True),
+            payload_bytes,
+            ec.ECDSA(hashes.SHA256()),
+        )
+        return True
+    except (InvalidSignature, ValueError):
+        return False
+
+
 async def _refuse(
     app,
     request: Request,
@@ -192,6 +209,14 @@ async def ingest_batch(request: Request):
     started = time.perf_counter()
     app = request.app
     settings = app.state.settings
+    stage_times: dict[str, float] = {}
+    last_mark = started
+
+    def lap(name: str) -> None:
+        nonlocal last_mark
+        now = time.perf_counter()
+        stage_times[name] = now - last_mark
+        last_mark = now
 
     body = await _read_limited(request)
     if body is None:
@@ -207,6 +232,7 @@ async def ingest_batch(request: Request):
             batch_id=None, source_module=None, detail="JSON invalide",
         )
 
+    lap("body")
     batch_text, module_text, raw_logs = _meta(payload)
     if raw_logs is not None:
         metrics.logs_received.inc(len(raw_logs))
@@ -218,6 +244,8 @@ async def ingest_batch(request: Request):
             app, request, cause="structure", code=422,
             batch_id=batch_text, source_module=module_text, detail="structure du lot non conforme",
         )
+
+    lap("validate")
 
     # 2. Proof of work, with the difficulty required by the server.  The current
     #    batch is included in the 1 s window, before the check.
@@ -236,14 +264,22 @@ async def ingest_batch(request: Request):
         )
     metrics.pow_validations.labels(result="accepted").inc()
 
-    # 3. Hash of the canonical received logs array.
-    actual_hash = hklib.payload_hash(parsed.logs)
+    lap("pow")
+
+    # 3. Hash of the canonical received logs array.  The same canonical bytes
+    #    feed the signature check and the Merkle leaves below, so the logs are
+    #    serialized once instead of four times.
+    canonical_logs = [hklib.canonical_json(event) for event in parsed.logs]
+    payload_bytes = b"[" + b",".join(canonical_logs) + b"]"
+    actual_hash = hklib.sha256_hex(payload_bytes)
     if actual_hash != parsed.payload_hash:
         return await _refuse(
             app, request, cause="hash", code=422,
             batch_id=str(parsed.batch_id), source_module=parsed.source_module,
             detail="payload_hash ne correspond pas au contenu",
         )
+
+    lap("hash")
 
     # 4. Key fingerprint is the only authority; the envelope key is not.
     try:
@@ -260,7 +296,7 @@ async def ingest_batch(request: Request):
     # 5. ECDSA P-256/SHA-256 over the canonical logs array.
     try:
         public_key = hklib.load_public_key(parsed.public_key)
-        signature_ok = hklib.verify_signature(public_key, parsed.logs, parsed.signature)
+        signature_ok = _verify_canonical(public_key, payload_bytes, parsed.signature)
     except Exception:  # noqa: BLE001
         signature_ok = False
     if not signature_ok:
@@ -269,6 +305,8 @@ async def ingest_batch(request: Request):
             batch_id=str(parsed.batch_id), source_module=parsed.source_module,
             detail="signature invalide",
         )
+
+    lap("signature")
 
     # 6. Freshness: 120 s in the past or in the future.
     now = datetime.now(timezone.utc)
@@ -280,6 +318,8 @@ async def ingest_batch(request: Request):
             detail="horodatage du lot hors tolérance",
         )
 
+    lap("clock")
+
     # 7. Replay.  A preliminary read is only an optimisation; the authoritative
     #    check happens again under the custody advisory lock below.
     if await _batch_exists(app, parsed.batch_id):
@@ -289,13 +329,20 @@ async def ingest_batch(request: Request):
             detail="lot déjà accepté",
         )
 
+    lap("replay_check")
+
     # --- accepted path: minimise, pseudonymise, redact, encrypt, chain ---------
     received_at = utcnow()
-    leaves_bytes = hklib.merkle_leaves(parsed.logs)
+    leaves_bytes = [hashlib.sha256(item).digest() for item in canonical_logs]
     leaves = [leaf.hex() for leaf in leaves_bytes]
+    leaves_packed = b"".join(leaves_bytes)
     root = hklib.merkle_root(leaves_bytes)
 
-    pseudos = {pseudonym(settings, event["subject_id"]) for event in parsed.logs}
+    pseudo_by_subject = {
+        event["subject_id"]: pseudonym(settings, event["subject_id"])
+        for event in parsed.logs
+    }
+    pseudos = set(pseudo_by_subject.values())
     try:
         async with app.state.db.connection(timeout=5) as conn:
             from .crypto import load_or_create_subject_keys
@@ -304,26 +351,39 @@ async def ingest_batch(request: Request):
     except Exception:  # noqa: BLE001
         return JSONResponse({"detail": "base momentanément indisponible"}, status_code=503)
 
+    lap("subject_keys")
+
     from .crypto import data_key_reference, encrypt_private
+
+    # 80 subjects per batch: hash each data key once, not once per event.
+    key_refs = {key: data_key_reference(key) for key in keys.values() if key is not None}
 
     redaction_counts = {"token": 0, "password": 0, "cookie": 0, "key": 0}
     event_rows: list[tuple] = []
-    private_rows: list[tuple] = []
     archive_events: list[dict[str, Any]] = []
+    # IPs and actors repeat heavily inside a batch (a few dozen distinct
+    # values for 500 events).  Caching turns 1 500 HMACs into ~150.
+    pseudo_cache: dict[str, str] = {}
     for index, event in enumerate(parsed.logs):
-        subject_pseudo = pseudonym(settings, event["subject_id"])
+        subject_pseudo = pseudo_by_subject[event["subject_id"]]
         masked_text, counts_text = redact_text(event["free_text"])
         masked_action, counts_action = redact_text(event["action"])
-        for kind, value in {**counts_text}.items():
+        for kind, value in counts_text.items():
             redaction_counts[kind] += int(value)
         for kind, value in counts_action.items():
             redaction_counts[kind] += int(value)
 
-        src_pseudo = pseudonym(settings, event["src_ip"])
-        dst_pseudo = pseudonym(settings, event["dst_ip"])
-        actor_pseudo = pseudonym(settings, event["actor"])
+        def cached_pseudonym(value: str) -> str:
+            inner = pseudo_cache.get(value)
+            if inner is None:
+                inner = pseudonym(settings, value)
+                pseudo_cache[value] = inner
+            return inner
+
+        src_pseudo = cached_pseudonym(event["src_ip"])
+        dst_pseudo = cached_pseudonym(event["dst_ip"])
+        actor_pseudo = cached_pseudonym(event["actor"])
         data_key = keys.get(subject_pseudo)
-        private_row = None
         envelope = None
         if data_key is not None:
             payload_private = {
@@ -335,18 +395,10 @@ async def ingest_batch(request: Request):
                 "action": masked_action,
             }
             nonce, ciphertext = encrypt_private(data_key, str(event["log_id"]), payload_private)
-            private_row = (
-                parsed.batch_id,
-                uuid.UUID(event["log_id"]),
-                subject_pseudo,
-                received_at,
-                nonce,
-                ciphertext,
-            )
             envelope = {
                 "nonce": b64(nonce),
                 "ciphertext": b64(ciphertext),
-                "key_ref": data_key_reference(data_key),
+                "key_ref": key_refs[data_key],
                 "alg": "AES-256-GCM",
             }
 
@@ -369,8 +421,6 @@ async def ingest_batch(request: Request):
             index,
             leaf_hash,
         ))
-        if private_row is not None:
-            private_rows.append(private_row)
         archive_events.append({
             "log_id": str(event["log_id"]),
             "timestamp": event["timestamp"],
@@ -390,11 +440,16 @@ async def ingest_batch(request: Request):
             "erased": envelope is None,
         })
 
+    lap("prepare")
+
     replay = False
     try:
         async with app.state.db.connection(timeout=8) as conn:
+            lap("db_pool_wait")
             async with conn.transaction():
+                lap("db_tx_begin")
                 await conn.execute("SELECT pg_advisory_xact_lock(%s)", (CUSTODY_LOCK_ID,))
+                lap("db_lock")
                 cur = await conn.execute(
                     "SELECT 1 FROM custody WHERE batch_id = %s", (str(parsed.batch_id),)
                 )
@@ -433,6 +488,7 @@ async def ingest_batch(request: Request):
                         leaves=leaves,
                         events=archive_events,
                     )
+                    lap("archive_build")
                     await insert_custody(conn, {
                         "batch_id": parsed.batch_id,
                         "source_module": parsed.source_module,
@@ -449,10 +505,9 @@ async def ingest_batch(request: Request):
                         "required_difficulty": required,
                         "archive_sha256": archive_sha,
                         "archive_size": len(object_bytes),
-                        "leaves": leaves,
+                        "leaves_bytes": leaves_packed,
                     })
                     await insert_events_bulk(conn, event_rows)
-                    await insert_private_bulk(conn, private_rows)
                     await insert_archive_pending(
                         conn,
                         batch_id=parsed.batch_id,
@@ -463,6 +518,7 @@ async def ingest_batch(request: Request):
                         created_at=received_at,
                     )
                     await insert_replication_jobs(conn, parsed.batch_id, received_at)
+            lap("db_commit")
     except UniqueViolation:
         replay = True
     except Exception:  # noqa: BLE001 - never leak SQL details to the client
@@ -477,6 +533,8 @@ async def ingest_batch(request: Request):
 
     elapsed = time.perf_counter() - started
     metrics.ingestion_seconds.observe(elapsed)
+    for stage, seconds in stage_times.items():
+        metrics.ingest_stage_seconds.labels(stage=stage).observe(seconds)
     metrics.logs_accepted.inc(len(parsed.logs))
     metrics.batches.labels(result="accepted").inc()
     for kind, value in redaction_counts_valid(redaction_counts).items():

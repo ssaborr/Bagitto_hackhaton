@@ -32,4 +32,17 @@ TODO : ce qui ne marche pas ou pas encore, ce qui pourrait casser sous charge.
 
 ## Outils d'assistance et licences
 
-TODO : assistants de programmation utilisés (IA comprise), code repris, bibliothèques ajoutées et leur licence.
+Une assistance par IA a été utilisée pour une partie du code. L'équipe reste responsable de l'ensemble du code livré et peut en expliquer chaque partie.
+
+Le point de départ est le socle fourni par l'organisation (squelette d'API, `docker-compose.yml`, tableaux de bord) ; le code métier, les migrations complémentaires et les tests ont été écrits par l'équipe.
+
+Bibliothèques ajoutées, embarquées sous forme de roues Linux dans `vendor/wheels/` :
+
+- FastAPI — MIT
+- Uvicorn — BSD-3-Clause
+- psycopg et psycopg-pool — LGPL-3.0
+- MinIO — Apache-2.0
+- cryptography — Apache-2.0 ou BSD-3-Clause
+- prometheus-client — Apache-2.0
+
+Les dépendances transitives (Starlette, Pydantic, AnyIO, etc.) sont distribuées sous licences permissives (MIT/BSD/Apache-2.0). Les images Docker du socle sont fournies par l'organisation avec leurs licences.

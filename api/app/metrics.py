@@ -27,12 +27,25 @@ class metrics:  # noqa: N801 - namespace mirroring the kit skeleton
         "Réception complète -> écriture durable Hot",
         buckets=(0.005, 0.01, 0.02, 0.03, 0.05, 0.075, 0.1, 0.15, 0.25, 0.5, 1.0, 2.5),
     )
+    ingest_stage_seconds = Histogram(
+        "hk_ingest_stage_seconds",
+        "Durée des étapes du chemin chaud (lots acceptés)",
+        ["stage"],
+        buckets=(0.001, 0.002, 0.005, 0.01, 0.02, 0.03, 0.05, 0.075, 0.1, 0.2, 0.5, 1.0),
+    )
     pow_validations = Counter("hk_pow_validations_total", "Contrôles de preuve de travail", ["result"])
-    pow_difficulty = Gauge("hk_pow_difficulty", "Difficulté PoW exigée (bits)")
-    replication_lag = Gauge("hk_replication_lag_seconds", "Retard de réplication", ["node"])
-    storage_healthy = Gauge("hk_storage_healthy", "1 si le stockage répond", ["node"])
+    pow_difficulty = Gauge(
+        "hk_pow_difficulty", "Difficulté PoW exigée (bits)", multiprocess_mode="max"
+    )
+    replication_lag = Gauge(
+        "hk_replication_lag_seconds", "Retard de réplication", ["node"], multiprocess_mode="max"
+    )
+    storage_healthy = Gauge(
+        "hk_storage_healthy", "1 si le stockage répond", ["node"], multiprocess_mode="max"
+    )
     integrity_last_verification = Gauge(
-        "hk_integrity_last_verification_timestamp", "Horodatage Unix de la dernière vérification"
+        "hk_integrity_last_verification_timestamp", "Horodatage Unix de la dernière vérification",
+        multiprocess_mode="max",
     )
     integrity_incidents = Counter("hk_integrity_incidents_total", "Corruptions détectées")
     restorations = Counter("hk_restorations_total", "Restaurations", ["source", "target"])
@@ -50,18 +63,31 @@ class metrics:  # noqa: N801 - namespace mirroring the kit skeleton
         ["route"],
         buckets=(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0),
     )
-    build_info = Gauge("hk_build_info", "Identité du rendu (valeur 1)", ["team"])
-    custody_chain_length = Gauge("hk_custody_chain_length", "Nombre de maillons dans custody (lu en base)")
+    build_info = Gauge(
+        "hk_build_info", "Identité du rendu (valeur 1)", ["team"], multiprocess_mode="max"
+    )
+    custody_chain_length = Gauge(
+        "hk_custody_chain_length", "Nombre de maillons dans custody (lu en base)",
+        multiprocess_mode="max",
+    )
     privacy_subjects = Gauge(
-        "hk_privacy_subjects", "Sujets dont la clé est active ou détruite (lu en base)", ["state"]
+        "hk_privacy_subjects", "Sujets dont la clé est active ou détruite (lu en base)", ["state"],
+        multiprocess_mode="livesum",
     )
     integrity_incidents_open = Gauge(
-        "hk_integrity_incidents_open", "Incidents d'intégrité non résolus (lu en base)"
+        "hk_integrity_incidents_open", "Incidents d'intégrité non résolus (lu en base)",
+        multiprocess_mode="max",
     )
     rejections = Counter("hk_rejections_total", "Lots refusés par cause", ["cause"])
-    pow_window_events = Gauge("hk_pow_window_events", "Événements comptés dans la fenêtre glissante de 1 s")
+    pow_window_events = Gauge(
+        "hk_pow_window_events", "Événements comptés dans la fenêtre glissante de 1 s",
+        multiprocess_mode="livesum",
+    )
     replication_writes = Counter("hk_replication_writes_total", "Écritures d'objets par nœud", ["node", "result"])
-    replication_pending = Gauge("hk_replication_pending_objects", "Objets en attente de copie par nœud", ["node"])
+    replication_pending = Gauge(
+        "hk_replication_pending_objects", "Objets en attente de copie par nœud", ["node"],
+        multiprocess_mode="max",
+    )
     integrity_objects_verified = Counter(
         "hk_integrity_objects_verified_total", "Objets N1 relus et vérifiés"
     )
@@ -70,7 +96,9 @@ class metrics:  # noqa: N801 - namespace mirroring the kit skeleton
         "Durée d'un passage du vérificateur",
         buckets=(0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0),
     )
-    chain_valid = Gauge("hk_chain_valid", "1 si la chaîne recalculée est intacte", ["chain"])
+    chain_valid = Gauge(
+        "hk_chain_valid", "1 si la chaîne recalculée est intacte", ["chain"], multiprocess_mode="max"
+    )
     audit_entries = Counter("hk_audit_entries_total", "Lignes ajoutées au journal d'audit", ["action", "result"])
     forensic_denials = Counter("hk_forensic_denials_total", "Accès forensiques refusés par motif", ["reason"])
 
