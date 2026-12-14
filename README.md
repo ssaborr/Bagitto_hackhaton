@@ -1,4 +1,4 @@
-# Équipe trustline — Chronique de confiance
+# Équipe Bagitto — Chronique de confiance
 
 > Ce dossier a été créé à partir du socle de l'organisation. Remplacez chaque « TODO » avant la remise :
 > `preflight-submission.py --stage final` refuse un dossier qui en contient encore.

@@ -1,4 +1,4 @@
-"""HK 2026 Trustline API — application wiring.
+"""HK 2026 Bagitto API — application wiring.
 
 The request path is intentionally short: a batch is accepted once its seven
 checks pass and one PostgreSQL transaction commits the Hot rows, the custody

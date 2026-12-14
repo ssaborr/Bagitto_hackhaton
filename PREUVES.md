@@ -1,4 +1,4 @@
-# Preuves — équipe trustline
+# Preuves — équipe Bagitto
 
 Cochez un point (`- [x]`) seulement quand vous l'avez **constaté**, et écrivez sa preuve juste en dessous : commande lancée et résultat, requête SQL, capture (fichier dans `preuves/`). Le jury refait les mêmes vérifications.
 

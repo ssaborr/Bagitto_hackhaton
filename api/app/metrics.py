@@ -120,7 +120,7 @@ def init_metrics() -> None:
 
     metrics.pow_difficulty.set(6)
     metrics.pow_window_events.set(0)
-    metrics.build_info.labels(team=os.environ.get("HK_TEAM_SLUG", "trustline")).set(1)
+    metrics.build_info.labels(team=os.environ.get("HK_TEAM_SLUG", "bagitto")).set(1)
 
     # Do not fake a valid chain: start at 0, then the verifier sets 1 after a
     # real recomputation.  A 0 is a measurement, unlike an absent series.

@@ -7,10 +7,10 @@
 # Vous pouvez ajouter des services (workers...) ; gardez les labels hk2026.role et les limites.
 # Budget total imposé par le jury : 4 vCPU, 6 Gio de RAM (exporteurs compris).
 
-name: hk2026-trustline
+name: hk2026-bagitto
 
 x-hk-env: &hk-env
-  HK_TEAM_SLUG: "trustline"
+  HK_TEAM_SLUG: "bagitto"
   HK_GENERATOR_PUBLIC_KEY_B64: ${HK_GENERATOR_PUBLIC_KEY_B64:-change-me}
   HK_GENERATOR_KEY_FINGERPRINT: ${HK_GENERATOR_KEY_FINGERPRINT:-change-me}
   HK_JURY_TOKEN: ${HK_JURY_TOKEN:-change-me}
@@ -50,7 +50,7 @@ x-minio: &minio
 services:
   api:
     build: *python-build
-    image: hk2026-trustline/api:local
+    image: hk2026-bagitto/api:local
     labels:
       hk2026.role: gateway
     ports:
@@ -72,7 +72,7 @@ services:
 
   storage-init:
     build: *python-build
-    image: hk2026-trustline/api:local
+    image: hk2026-bagitto/api:local
     command: ["python", "-m", "app.init_storage"]
     environment: *hk-env
     depends_on: [warm-n1, cold-n2, cold-n3]

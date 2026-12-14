@@ -1,4 +1,4 @@
-"""Configuration and shared constants for the Trustline HK 2026 API.
+"""Configuration and shared constants for the Bagitto HK 2026 API.
 
 Every value the jury controls is read from the exact environment variable names
 from .env.example.  No secret or key is hardcoded here.
@@ -53,7 +53,7 @@ def _env_int(name: str, default: int) -> int:
 
 @dataclass(frozen=True)
 class Settings:
-    team_slug: str = field(default_factory=lambda: _env("HK_TEAM_SLUG", "trustline"))
+    team_slug: str = field(default_factory=lambda: _env("HK_TEAM_SLUG", "bagitto"))
     generator_public_key_b64: str = field(default_factory=lambda: _env("HK_GENERATOR_PUBLIC_KEY_B64", ""))
     generator_key_fingerprint: str = field(
         default_factory=lambda: _env("HK_GENERATOR_KEY_FINGERPRINT", "").strip().lower()

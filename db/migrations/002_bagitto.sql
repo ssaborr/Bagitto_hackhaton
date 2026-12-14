@@ -1,4 +1,4 @@
--- HK 2026 — Trustline schema additions
+-- HK 2026 — Bagitto schema additions
 -- Applied automatically on a fresh database by TimescaleDB (migrations dir).
 
 ALTER TABLE custody ADD COLUMN IF NOT EXISTS required_difficulty integer NOT NULL DEFAULT 6;
