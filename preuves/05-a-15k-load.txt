@@ -1,72 +1,92 @@
 === Essai A — 15 000 événements/s offerts pendant 60 s (1800 lots de 500) ===
-Date: 2026-12-14 (après writer unique groupé, COPY groupé et réduction des index events)
-Outil: tmp/load_fresh.py (générateur du kit, created_at à l'envoi), seed fraîche 992017
+Date: 2026-12-14 (architecture FastAck : reçu durable intake_batches, matérialiseur
+      et réplicateur d'archives dans un processus séparé de la boucle API)
+Outil: tmp/load_fresh.py (générateur du kit, created_at à l'envoi), seed fraîche 778017
+Commande: python tmp/load_fresh.py --rate 15000 --duration 60 --seed 778017 \
+          --report tmp/a-fastack-60.json
 Résultat client:
 {
   "tool": "load_fresh",
   "url": "http://localhost:19443/ingest/batch",
   "target_events_per_second": 15000,
-  "achieved_events_per_second": 14991.3,
+  "achieved_events_per_second": 15002.5,
   "batch_size": 500,
   "batches_prepared": 1800,
-  "preparation_seconds": 38.5,
-  "duration_seconds": 60.035,
+  "preparation_seconds": 37.6,
+  "duration_seconds": 59.99,
   "status_counts": {
     "202": 1800
   },
   "client_latency_ms": {
-    "p50": 175.6,
-    "p95": 815.16,
-    "p99": 955.74,
-    "max": 1111.92
+    "p50": 38.09,
+    "p95": 403.33,
+    "p99": 1263.15,
+    "max": 1582.35
   },
   "note": "created_at stamped at send time; logs/hash/signature/PoW are generator output"
 }
 
-Métriques serveur (histogramme hk_ingestion_seconds, lues via /metrics):
+Métriques serveur (delta de l'histogramme hk_ingestion_seconds sur le run):
 {
   "samples": 1800,
-  "mean_ms": 261.56,
-  "p50_ms": 157.0,
-  "p95_ms": 869.35,
-  "p99_ms": 985.48,
-  "buckets": {
-    "0.005": 0,
-    "0.01": 0,
-    "0.02": 0,
-    "0.03": 142,
-    "0.05": 362,
-    "0.075": 543,
-    "0.1": 687,
-    "0.15": 886,
-    "0.25": 1086,
-    "0.5": 1481,
-    "1.0": 1791,
+  "mean_ms": 80.25,
+  "p50_ms_estime": 26.8,
+  "p90_ms_estime": 142.7,
+  "p95_ms_estime": 373.4,
+  "p99_ms_estime": 1150.0,
+  "buckets_cumules": {
+    "0.02": 578,
+    "0.03": 1053,
+    "0.05": 1344,
+    "0.075": 1497,
+    "0.1": 1567,
+    "0.15": 1629,
+    "0.25": 1671,
+    "0.5": 1750,
+    "1.0": 1780,
     "2.5": 1800,
     "inf": 1800
-  }
+  },
+  "part_le_50_ms": "1344/1800 = 74.7 %"
 }
 
-Temps moyens par étape serveur (hk_ingest_stage_seconds, cumulés depuis le redémarrage de l'API):
-archive_prepare        0.35 ms  n=1800
-body                   5.87 ms  n=1800
-clock                  0.01 ms  n=1800
-db_commit            239.72 ms  n=1800
-hash                   1.12 ms  n=1800
-pow                    0.07 ms  n=1800
-prepare                9.55 ms  n=1800
-signature              0.44 ms  n=1800
-subject_keys           1.12 ms  n=1800
-validate               3.31 ms  n=1800
+Temps moyens par étape serveur (hk_ingest_stage_seconds, delta / 1800 requêtes):
+body               4.62 ms
+validate           3.16 ms
+pow                0.07 ms
+hash               0.81 ms
+signature          0.43 ms
+clock              0.01 ms
+subject_keys       1.13 ms
+prepare            6.07 ms
+archive_prepare    0.37 ms
+db_commit         63.59 ms   (attente du writer + INSERT recepissé + COMMIT fsync)
+
+État durable après le run (PostgreSQL Hot):
+- intake_batches : 0 en `pending`, 1800 en `done` ; délai maximum
+  `processed_at - received_at` = 1,579 s (borne contractuelle : 5 s).
+- replication_jobs : 5400 `done`, 0 `pending` ; archive_pending : 0.
+- objets `batches/<batch_id>.json` présents sur N1, N2 et N3 (contrôle D/12b).
+
+Comparaison de deux essais courts de 10 s sur le même code (aucune autre charge hôte):
+- seed 778013 : 300/300 `202`, 14 994,9 événements/s ; client p50/p95/p99
+  31,6/68,2/115,6 ms ; serveur moyenne 26,0 ms, 93,0 % <= 50 ms, 98,7 % <= 75 ms,
+  100 % <= 150 ms -> p99 serveur ~75-100 ms.
+- seed 778016 : 300/300 `202`, 15 008,9 événements/s ; client p50/p95/p99
+  34,0/96,9/156,0 ms ; serveur moyenne 31,6 ms, 86,3 % <= 50 ms, 98,3 % <= 100 ms,
+  100 % <= 250 ms -> p99 serveur ~100-150 ms.
 
 === Lecture honnête ===
-- 1800/1800 lots reçus en 202, zéro 500, zéro lot légitime perdu : objectif de sûreté atteint.
-- Débit soutenu : 14 991 événements/s pendant 60 s (contre ~7 683 avant les optimisations).
-- Latence client : p50 175,60 ms, p95 815,16 ms, p99 955,74 ms, max 1 111,92 ms.
-- Latence serveur (hk_ingestion_seconds) : moyenne 261,56 ms, p50 157,0 ms, p95 869,35 ms,
-  p99 985,48 ms ; 362/1800 requêtes (20,1 %) terminent en <= 50 ms.
-- db_commit (attente du writer + transaction Hot) est le poste dominant : 239,72 ms en moyenne.
-- Les essais courts de 10 s donnent un p99 serveur de 488 ms à 985 ms selon les runs ; le
-  meilleur essai court observé est 488,10 ms (seed 992011).
-- L'objectif p99 <= 50 ms n'est PAS atteint (environ 20x au-dessus sur cet essai soutenu).
-  Voir README "Limites connues" et "Nos choix techniques".
+- 1800/1800 lots reçus en `202`, zéro `500`, zéro lot légitime perdu : objectif de sûreté atteint.
+- Débit soutenu : 15 002,5 événements/s pendant 60 s.
+- La médiane et la moyenne serveur ont fortement baissé par rapport à l'essai 60 s précédent
+  (p50 157 -> ~27 ms ; moyenne 261,6 -> 80,3 ms), et les essais de 10 s atteignent 86-93 % de
+  lots <= 50 ms.
+- La queue p99 reste au-dessus de la cible : p99 client 1,26 s, p99 serveur ~1,15 s, 74,7 % des
+  lots <= 50 ms. Les journaux PostgreSQL montrent des `COMMIT` de 0,99 à 1,53 s pendant le run
+  (et des groupes de matérialisation simultanés de 1,0 à 1,55 s), sans checkpoint journalisé ;
+  pg_test_fsync mesure pourtant 1,83 ms/op en fdatasync (547 op/s). Ce sont donc des rafales
+  d'I/O/fsync côté hôte Docker Desktop, pas un coût structurel du writer : sa file reste à
+  0-4 ms et toutes les matérialisations terminent sous 1,58 s.
+- L'objectif p99 <= 50 ms n'est PAS atteint (queue ~1,5-2x au-dessus sur les meilleurs essais
+  courts, davantage sur ce run 60 s). Voir README "Limites connues" et "Nos choix techniques".

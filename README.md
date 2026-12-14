@@ -50,21 +50,28 @@ secret du générateur de développement n'est requis au démarrage.
 
 Douze services, aucun service supplémentaire, seuls `gateway` (API) et `grafana` sont publiés.
 
-1. **Chemin chaud.** L'API vérifie la taille du corps, le JSON et le schéma, puis les sept
-   contrôles dans l'ordre imposé : structure `422`, preuve de travail `429`, hash `422`, clé
+1. **Chemin chaud (FastAck).** L'API vérifie la taille du corps, le JSON et le schéma, puis les
+   sept contrôles dans l'ordre imposé : structure `422`, preuve de travail `429`, hash `422`, clé
    `403`, signature `403`, horloge `422`, rejeu `409`. La difficulté PoW est décidée par le
    serveur avec une fenêtre glissante d'une seconde (6 bits, 8 bits au-delà de 20 000
-   événements/s). Le lot accepté est minimisé, pseudonymisé, masqué, chiffré, puis écrit dans
-   **une seule transaction Hot** : lignes `events`, maillon `custody`, objet en attente
-   `archive_pending` et trois `replication_jobs`. Le `202` n'est renvoyé qu'après le commit ;
-   aucun appel MinIO n'a lieu avant. Côté base, un écrivain unique (`CommitWriter`) regroupe les
-   lots déjà prêts en un commit groupé : verrou de chaîne pris une fois, `COPY` des événements,
-   insertions bulk et un seul `fsync`.
-2. **Archivage asynchrone.** Un worker unique consomme l'outbox durable et écrit un seul objet
-   `batches/<batch_id>.json` sur N1, N2 et N3. L'objet contient le lot canonique **et** son
-   manifeste embarqué (feuilles Merkle, hash, chaîne), donc les trois nœuds ont exactement le
-   même nombre d'objets pour l'épreuve F. Les échecs sont réessayés avec backoff ; l'outbox
-   survit à un redémarrage et rattrape N2 après une panne.
+   événements/s). Le lot accepté est minimisé, pseudonymisé, masqué, chiffré, puis seul un
+   **petit reçu durable** est écrit dans Hot : une ligne `intake_batches` (fragments d'archive
+   zstd déjà masqués, sans PII en clair). Le `202` n'est renvoyé qu'après ce `COMMIT` ; aucun
+   appel MinIO n'a lieu avant. L'insertion utilise `ON CONFLICT (batch_id) DO NOTHING RETURNING
+   batch_id` : cette table est à la fois le registre de rejeu (conservée sans purge) et la file
+   durable. Côté base, un écrivain unique (`CommitWriter`) regroupe les reçus déjà prêts en un
+   commit groupé.
+2. **Matérialisation et archivage asynchrones.** Un processus enfant séparé (`app.pipeline`)
+   consomme `intake_batches` par `seq` et construit en une transaction les lignes `events`, le
+   maillon `custody`, l'outbox `archive_pending` et les trois `replication_jobs`, puis libère le
+   payload. Le réplicateur d'archives tourne dans **ce même processus**, pas dans la boucle de
+   l'API : zstd, hachage et les PUT MinIO ne peuvent donc pas retarder les commits d'ingestion.
+   Il reconstruit l'objet WORM exact (lot canonique + manifeste embarqué : feuilles Merkle, hash,
+   chaîne) depuis les fragments d'intake et les hashes de `custody`, puis écrit un seul objet
+   `batches/<batch_id>.json` sur N1, N2 et N3 : les trois nœuds ont exactement le même nombre
+   d'objets pour l'épreuve F. Les échecs sont réessayés avec backoff ; l'outbox survit à un
+   redémarrage et rattrape N2 après une panne. Les événements et la custody sont visibles en
+   moins de 5 s (mesuré : ~20 ms à vide, maximum 1,58 s pendant l'essai A de 60 s).
 3. **Intégrité.** Le vérificateur relit N1 par rotation (intervalle ≤ 10 s), compare l'octet
    attendu à `custody.archive_sha256` — jamais au SHA affiché dans les métadonnées N1 — ouvre un
    incident, restaure depuis N2, écrit une nouvelle version N1, referme l'incident et audite la
@@ -109,26 +116,32 @@ Douze services, aucun service supplémentaire, seuls `gateway` (API) et `grafana
 
 ## Nos choix techniques
 
-1. **Commit Hot puis outbox durable, plutôt que trois écritures MinIO synchrones.** Le `202`
-   arrive après le commit PostgreSQL, ce qui protège la durabilité et garde le chemin chaud
-   court. L'outbox et les jobs sont dans la même transaction : un redémarrage ne perd rien. Lors
-   de l'essai F, l'ingestion a répondu `202` avec N2 arrêté, N2 est apparu `unhealthy` en 1,51 s,
-   puis le rattrapage a terminé en 5,83 s avec des comptes d'objets égaux. L'alternative
-   synchrone aurait ajouté la latence des trois PUT et fait échouer l'ingestion pendant la panne.
-2. **Un seul worker uvicorn et un écrivain Hot unique, plutôt que plusieurs processus.** La
-   fenêtre PoW et l'état de chaîne sont partagés sans coordination inter-processus, et les
-   métriques ne sont pas dupliquées. Les écritures Hot passent par une seule connexion dédiée
-   (`CommitWriter`) qui prend le verrou de chaîne une fois par groupe, vérifie le rejeu, puis
-   écrit dans une transaction groupée : `COPY` des lignes `events`, insertions bulk
-   `custody`/`archive_pending`/`replication_jobs`, un seul `COMMIT`. Les index de `events` ont
-   été réduits au seul `events_batch_hash` (la recherche forensique par pseudonyme parcourt la
-   fenêtre de 24 h, mesurée à ~70 ms avec `LIMIT 1001`), ce qui a supprimé ~80 % du coût de
-   `COPY`. Mesure honnête de l'essai A à 15 000 événements/s offerts pendant 60 s (seed fraîche
-   992017) : **1 800/1 800 lots acceptés en `202`, zéro `500`, zéro lot légitime perdu**, débit
-   soutenu **14 991 événements/s**, p50 serveur **157 ms**, p99 serveur **985 ms** (client
-   p50/p99 176/956 ms), 362/1 800 requêtes ≤ 50 ms. L'objectif p99 ≤ 50 ms n'est pas atteint
-   (meilleur essai court de 10 s : p99 serveur 488 ms, seed 992011). Un prototype à trois
-   workers n'a pas amélioré la latence client à 5 000 événements/s et n'a pas été retenu.
+1. **FastAck : reçu durable minimal, matérialisation hors requête, plutôt que trois écritures
+   MinIO synchrones.** Le `202` arrive après le `COMMIT` de la seule ligne `intake_batches` ;
+   le matérialiseur séparé construit `events`, `custody`, l'outbox et les jobs dans les 5 s.
+   Un redémarrage ne perd rien : le reçu et la file sont la même ligne durable. Lors de l'essai
+   F, l'ingestion a répondu `202` avec N2 arrêté, N2 est apparu `unhealthy` en 1,51 s, puis le
+   rattrapage a terminé en 5,83 s avec des comptes d'objets égaux. L'alternative synchrone
+   aurait ajouté la latence des trois PUT et fait échouer l'ingestion pendant la panne.
+2. **Un seul worker uvicorn, un écrivain Hot unique pour les reçus, un processus matérialiseur
+   séparé.** La fenêtre PoW et l'état de chaîne sont partagés sans coordination inter-processus,
+   et les métriques ne sont pas dupliquées. Les reçus passent par une seule connexion dédiée
+   (`CommitWriter`) qui regroupe les lots prêts en un `INSERT ... ON CONFLICT DO NOTHING
+   RETURNING` et un seul `COMMIT`. Le processus enfant `app.pipeline` prend le verrou de chaîne
+   une fois par groupe, écrit `COPY` des `events`, `custody`, `archive_pending` et
+   `replication_jobs`, libère le payload, et exécute lui-même le réplicateur d'archives : la
+   boucle de l'API ne fait ni zstd, ni hachage lourd, ni PUT MinIO. Les index de `events` ont
+   été réduits au seul `events_batch_hash` (recherche forensique par pseudonyme dans la fenêtre
+   de 24 h, ~70 ms avec `LIMIT 1001`) et un index BRIN couvre `received_at`. Mesure honnête de
+   l'essai A à 15 000 événements/s offerts pendant 60 s sur cette architecture (seed fraîche
+   778017) : **1 800/1 800 lots acceptés en `202`, zéro `500`, zéro lot légitime perdu**, débit
+   soutenu **15 002,5 événements/s**, client p50/p95/p99 **38,1 / 403,3 / 1 263,2 ms**, serveur
+   (`hk_ingestion_seconds`) moyenne **80,3 ms**, p50 ≈ 27 ms, p95 ≈ 373 ms, p99 ≈ **1,15 s**,
+   1 344/1 800 requêtes (74,7 %) ≤ 50 ms. Les essais courts de 10 s sans incident hôte donnent
+   un p99 serveur d'environ 83 à 133 ms et 86 à 93 % de lots ≤ 50 ms (seeds 778013/778016).
+   L'objectif p99 ≤ 50 ms n'est pas atteint ; la queue restante vient de rafales `COMMIT`/fsync
+   de 0,4 à 1,5 s côté hôte Docker Desktop, pas de la file du writer (0–4 ms). Un prototype à
+   trois workers n'a pas amélioré la latence client à 5 000 événements/s et n'a pas été retenu.
 3. **Manifeste embarqué dans un objet unique par nœud, hash attendu dans `custody`.** Les comptes
    d'objets N1/N2/N3 restent égaux pour l'épreuve F, sans second objet à répliquer. Le
    vérificateur ne fait jamais confiance au SHA affiché à côté de l'objet N1 : lors de l'essai C,
@@ -144,15 +157,18 @@ Douze services, aucun service supplémentaire, seuls `gateway` (API) et `grafana
 ## Limites connues
 
 - **Performance.** L'objectif « 15 000 événements/s avec p99 ≤ 50 ms » n'est pas atteint sur le
-  poste de développement : l'essai A soutenu de 60 s (1 800 lots, seed fraîche 992017) a accepté
-  1 800/1 800 lots (`202`), sans `500` ni lot perdu, à **14 991 événements/s** soutenus, avec un
-  p50 serveur de **157 ms** et un p99 serveur de **985 ms** (client p50/p99 176/956 ms ; 362/1 800
-  requêtes ≤ 50 ms). Les essais courts de 10 s donnent un p99 serveur de 488 ms à 985 ms selon
-  les runs (variance notable ; meilleur : 488 ms). Le goulot est le writer Hot (occupé ~84–88 %
-  du temps) : coût et queues de `COPY` (p99 ~100–115 ms) et de `COMMIT` (p99 ~47–71 ms), alors
-  que la boucle d'événements de l'API n'ajoute qu'une latence de planification mesurée ≤ 46 ms
-  au p99. Le débit et la durabilité sont tenus, mais la latence p99 reste environ 10 à 20×
-  au-dessus de la cible. Ce point est documenté tel quel, sans revendication inverse.
+  poste de développement. L'essai A soutenu de 60 s sur l'architecture FastAck (1 800 lots, seed
+  fraîche 778017) a accepté 1 800/1 800 lots (`202`), sans `500` ni lot perdu, à **15 002,5
+  événements/s** soutenus, avec un p50 serveur d'environ **27 ms**, une moyenne de **80,3 ms** et
+  un p99 serveur d'environ **1,15 s** (client p50/p95/p99 38,1/403,3/1 263,2 ms ; 1 344/1 800
+  requêtes ≤ 50 ms). Les essais courts de 10 s sans contention hôte donnent un p99 serveur de
+  ~83 à 133 ms avec 86 à 93 % des lots ≤ 50 ms (seeds 778013/778016). Le débit et la durabilité
+  sont tenus, et la médiane comme la moyenne ont fortement baissé (moyenne 261 → 80 ms ; p50
+  157 → ~27 ms), mais la queue p99 reste dominée par des rafales `COMMIT`/fsync de 0,4 à 1,5 s
+  observées dans les journaux PostgreSQL (Docker Desktop sur Windows) ; plusieurs `COMMIT`
+  bloquent alors simultanément l'API et le matérialiseur. La file d'attente du writer reste
+  faible (0–4 ms en général) et la matérialisation terminée dans le délai de 5 s (maximum
+  1,58 s pendant l'essai de 60 s). Ce point est documenté tel quel, sans revendication inverse.
 - **Ressources locales.** Docker Desktop utilise ici le stockage d'images containerd ; cAdvisor
   0.49.1 ne lit pas les métadonnées de couche par conteneur dans ce mode. Les tuiles CPU,
   mémoire, redémarrages et réseau de cAdvisor restent donc vides **localement**, alors que les

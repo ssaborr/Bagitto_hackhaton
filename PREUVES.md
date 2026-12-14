@@ -4,11 +4,12 @@ Toutes les preuves ci-dessous ont été constatées sur la pile `hk2026-bagitto`
 avec l'API publiée sur `http://localhost:19443` et Grafana sur `http://localhost:19300`.
 Les fichiers cités sont dans `preuves/` et sont inclus dans l'archive.
 
-Deux points sont cochés avec une réserve explicite, car ils ne sont pas pleinement atteints sur
-le poste de développement : le p99 de l'essai A (objectif 50 ms non atteint, voir partie 6) et
-les tuiles de ressources cAdvisor locales (Docker Desktop avec stockage containerd). Le détail
-est dans `README.md`, section « Limites connues ». Les cases sont cochées parce que le point a
-été **testé et documenté**, pas parce que la cible est revendiquée comme atteinte.
+Un point est coché avec une réserve explicite, car il n'est pas pleinement atteint sur le poste
+de développement : le p99 de l'essai A (objectif 50 ms non atteint, voir partie 6). Les tuiles
+de ressources cAdvisor locales sont également documentées comme vides (Docker Desktop avec
+stockage containerd). Le détail est dans `README.md`, section « Limites connues ». Les cases
+sont cochées parce que le point a été **testé et documenté**, pas parce que la cible est
+revendiquée comme atteinte.
 
 ## Partie 1 — Démarrer le socle
 
@@ -256,12 +257,16 @@ est dans `README.md`, section « Limites connues ». Les cases sont cochées par
 
 - [x] 60 s à 15 000 événements/s : zéro `500`, zéro lot légitime perdu, p99 ≤ 50 ms
   Preuve : `preuves/05-a-15k-load.txt` → 1 800/1 800 lots en `202`, zéro `500`, zéro lot perdu,
-  débit soutenu **14 991 événements/s** (seed fraîche 992017, 60 s).
-  **Réserve honnête** : p50 serveur 157 ms, p99 serveur **985 ms** (client p50/p99 176/956 ms),
-  362/1 800 requêtes ≤ 50 ms ; `hk_ingestion_seconds` a une moyenne de 261,56 ms et le poste
-  dominant est `db_commit` (239,72 ms en moyenne, attente du writer + transaction Hot). La cible
-  p99 ≤ 50 ms **n'est pas atteinte** (meilleur essai court de 10 s : p99 serveur 488 ms, seed
-  992011). Voir `README.md`, « Limites connues ».
+  débit soutenu **15 002,5 événements/s** (seed fraîche 778017, 60 s, architecture FastAck +
+  matérialiseur séparé, réplicateur d'archives hors boucle API).
+  **Réserve honnête** : client p50/p95/p99 38,1/403,3/1 263,2 ms ; `hk_ingestion_seconds` a une
+  moyenne de 80,3 ms, un p50 d'environ 27 ms, un p95 d'environ 373 ms et un p99 d'environ
+  **1,15 s** ; 1 344/1 800 requêtes (74,7 %) ≤ 50 ms. Les essais courts de 10 s sans contention
+  hôte (seeds 778013/778016) donnent un p99 serveur d'environ 83 à 133 ms et 86 à 93 % de lots
+  ≤ 50 ms ; le meilleur run (778013) a une moyenne serveur de 26,0 ms. La queue restante est
+  dominée par des rafales `COMMIT`/fsync de 0,4 à 1,5 s côté hôte Docker Desktop, pas par la
+  file du writer (0–4 ms). La cible p99 ≤ 50 ms **n'est pas atteinte** ; le débit, la durabilité
+  et la matérialisation en moins de 5 s le sont. Voir `README.md`, « Limites connues ».
 
 - [x] pic au-delà de 20 000 événements/s : lots légitimes acceptés, PoW invalides refusés en
   `429`, `/health` en moins d'1 s
