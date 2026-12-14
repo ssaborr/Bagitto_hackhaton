@@ -123,6 +123,9 @@ class IntegrityVerifier:
                     "       current_hash, source_module, created_at, pow_nonce, pow_difficulty "
                     "FROM custody "
                     "WHERE archive_sha256 IS NOT NULL "
+                    "AND NOT EXISTS (SELECT 1 FROM replication_jobs j "
+                    "                WHERE j.batch_id = custody.batch_id AND j.node = 'n1' "
+                    "                AND j.status <> 'done') "
                     "ORDER BY (integrity_status IN ('corrupt', 'failed')) DESC, "
                     "         (last_verified_at IS NULL) DESC, "
                     "         last_verified_at ASC NULLS FIRST, seq DESC "
@@ -180,7 +183,11 @@ class IntegrityVerifier:
             async with self.app.state.db.connection(timeout=3) as conn:
                 cur = await conn.execute(
                     "SELECT batch_id::text, archive_etag FROM custody "
-                    "WHERE archive_etag IS NOT NULL ORDER BY seq DESC LIMIT %s",
+                    "WHERE archive_etag IS NOT NULL "
+                    "AND NOT EXISTS (SELECT 1 FROM replication_jobs j "
+                    "                WHERE j.batch_id = custody.batch_id AND j.node = 'n1' "
+                    "                AND j.status <> 'done') "
+                    "ORDER BY seq DESC LIMIT %s",
                     (MAX_HEAD_SWEEP,),
                 )
                 rows = await cur.fetchall()
@@ -307,11 +314,21 @@ class IntegrityVerifier:
     async def _mark_valid(self, batch_id: str) -> None:
         try:
             async with self.app.state.db.connection(timeout=3) as conn:
-                await conn.execute(
-                    "UPDATE custody SET integrity_status = 'valid', last_verified_at = now() "
-                    "WHERE batch_id = %s",
-                    (batch_id,),
-                )
+                async with conn.transaction():
+                    await conn.execute(
+                        "UPDATE custody SET integrity_status = 'valid', last_verified_at = now() "
+                        "WHERE batch_id = %s",
+                        (batch_id,),
+                    )
+                    # An object that was missing only because its replication
+                    # job was still queued must not leave an incident open
+                    # forever once the copy lands.  This is also the normal
+                    # closure path when N1 was repaired externally.
+                    await conn.execute(
+                        "UPDATE integrity_incidents SET status = 'restored', resolved_at = now() "
+                        "WHERE batch_id = %s AND node = 'n1' AND status = 'open'",
+                        (batch_id,),
+                    )
         except Exception:  # noqa: BLE001
             pass
 

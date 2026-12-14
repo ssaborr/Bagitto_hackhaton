@@ -43,6 +43,12 @@ scrape_configs:
     scrape_interval: 5s
     static_configs:
       - targets: ["postgres-exporter:9187"]
+    metric_relabel_configs:
+      # Tuile D : comparer le compteur API (somme sans label) au total lu en base.
+      # Les labels instance/job/server du scraper empechent l'operation binaire
+      # de matcher et la tuile resterait vide ; on les retire.
+      - regex: "instance|job|server"
+        action: labeldrop
 
   # sondes vues de l'extérieur : le service répond-il, et en combien de temps ?
   - job_name: probes

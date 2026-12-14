@@ -142,11 +142,14 @@ services:
     image: ${HK_IMAGE_CADVISOR:-hk2026/cadvisor:v0.49.1}
     command:
       - --docker_only=true
+      - --containerd=/run/containerd/containerd.sock
+      - --containerd-namespace=moby
       - --housekeeping_interval=5s
       - --store_container_labels=false
       - --whitelisted_container_labels=com.docker.compose.project,com.docker.compose.service,hk2026.role
       - --disable_metrics=percpu,sched,tcp,udp,hugetlb,referenced_memory,cpu_topology,resctrl,advtcp,memory_numa,process
     privileged: true
+    cgroup: host
     devices: ["/dev/kmsg"]
     volumes:
       - /:/rootfs:ro

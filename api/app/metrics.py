@@ -146,6 +146,11 @@ def init_metrics() -> None:
     for action, result in _AUDIT_SERIES:
         metrics.audit_entries.labels(action=action, result=result)
 
+    # The A synthesis and A trial tiles sum increase() over code=~"5..".  An
+    # explicit zero series makes the panel show 0 instead of "pas de mesure";
+    # any real 5xx response increments the matching route/code series.
+    metrics.http_requests.labels(route="/ingest/batch", method="POST", code="500")
+
     metrics.pow_difficulty.set(6)
     metrics.pow_window_events.set(0)
     metrics.build_info.labels(team=os.environ.get("HK_TEAM_SLUG", "bagitto")).set(1)
