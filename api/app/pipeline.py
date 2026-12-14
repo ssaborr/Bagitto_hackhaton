@@ -21,13 +21,19 @@ from __future__ import annotations
 import asyncio
 import logging
 import signal
+from types import SimpleNamespace
 
+from minio import Minio
 from psycopg import AsyncConnection
+from psycopg_pool import AsyncConnectionPool
+from urllib3 import PoolManager, Timeout
 
 from . import hklib
-from .archive import unpack_intake_payload
+from .archive import ArchiveWorker, unpack_intake_payload
 from .config import (
     CUSTODY_LOCK_ID,
+    MINIO_HOSTS,
+    NODES,
     PIPELINE_MAX_BATCHES,
     PIPELINE_POLL_SECONDS,
     Settings,
@@ -176,9 +182,9 @@ async def _connect(settings: Settings) -> AsyncConnection:
     return conn
 
 
-async def run() -> None:
+async def run(stopping: asyncio.Event | None = None) -> None:
     settings = Settings()
-    stopping = asyncio.Event()
+    stopping = stopping or asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
         try:
@@ -268,12 +274,72 @@ async def run() -> None:
             pass
 
 
+async def _run_archiver(stopping: asyncio.Event) -> None:
+    """Replicate staged WORM objects to N1/N2/N3 from THIS process.
+
+    Running archive rebuild + MinIO PUTs here (a separate OS process from the
+    API) keeps the request event loop free of zstd/hash/GIL bursts, so
+    ``db_commit`` is no longer delayed by background archive ticks.
+    """
+    settings = Settings()
+    pool = AsyncConnectionPool(
+        settings.db_dsn,
+        min_size=1,
+        max_size=4,
+        open=False,
+        max_idle=60,
+        check=AsyncConnectionPool.check_connection,
+    )
+    await pool.open(wait=False)
+    minio = {
+        node: Minio(
+            MINIO_HOSTS[node],
+            access_key=settings.minio_user,
+            secret_key=settings.minio_password,
+            secure=False,
+            http_client=PoolManager(
+                timeout=Timeout(connect=2.0, read=3.0),
+                maxsize=16,
+                retries=False,
+            ),
+        )
+        for node in NODES
+    }
+    shim = SimpleNamespace(
+        state=SimpleNamespace(
+            settings=settings, db=pool, minio=minio, storage_stats={}
+        )
+    )
+    worker = ArchiveWorker(shim)
+    logger.info("archive worker started in pipeline process")
+    while not stopping.is_set():
+        try:
+            await worker.tick()
+        except asyncio.CancelledError:
+            break
+        except Exception as exc:  # noqa: BLE001 - background loop must survive
+            logger.warning("archive tick error: %s", type(exc).__name__)
+        try:
+            await asyncio.wait_for(stopping.wait(), timeout=0.25)
+        except asyncio.TimeoutError:
+            pass
+    try:
+        await pool.close()
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def main() -> None:
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
-    asyncio.run(run())
+
+    async def _both() -> None:
+        stopping = asyncio.Event()
+        await asyncio.gather(run(stopping), _run_archiver(stopping))
+
+    asyncio.run(_both())
 
 
 if __name__ == "__main__":

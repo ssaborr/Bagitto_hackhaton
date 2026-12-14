@@ -13,6 +13,9 @@ from dataclasses import dataclass, field
 BUCKET = "logs"
 NODES = ("n1", "n2", "n3")
 MINIO_HOSTS = {"n1": "warm-n1:9000", "n2": "cold-n2:9000", "n3": "cold-n3:9000"}
+# When true (default) the archive replicator runs in the materialiser child
+# process instead of the API event loop, avoiding GIL/thread bursts on ingest.
+ARCHIVE_IN_PIPELINE = os.environ.get("HK_ARCHIVE_IN_PIPELINE", "1") == "1"
 ARCHIVE_PREFIX = "batches/"
 
 # PostgreSQL advisory lock keys: one writer per chain.

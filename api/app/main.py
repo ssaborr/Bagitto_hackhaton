@@ -36,6 +36,7 @@ from .archive import (
     storage_watch,
 )
 from .config import (
+    ARCHIVE_IN_PIPELINE,
     MINIO_HOSTS,
     NODES,
     RETENTION_CLEANUP_SECONDS,
@@ -237,11 +238,14 @@ async def lifespan(app: FastAPI):
         asyncio.create_task(storage_watch(app), name="storage-watch"),
         asyncio.create_task(db_watch(app), name="db-watch"),
         asyncio.create_task(pow_decay_task(app), name="pow-decay"),
-        asyncio.create_task(app.state.archive_worker.run(), name="archive-worker"),
         asyncio.create_task(app.state.verifier.run_forever(), name="integrity-verifier"),
         asyncio.create_task(retention_loop(app), name="retention-cleanup"),
         asyncio.create_task(_pipeline_supervisor(app), name="pipeline-supervisor"),
     ]
+    if not ARCHIVE_IN_PIPELINE:
+        tasks.append(
+            asyncio.create_task(app.state.archive_worker.run(), name="archive-worker")
+        )
 
     # The ingest path allocates hundreds of thousands of short-lived objects per
     # second (one dict/list tree per received event).  With the CPython default
