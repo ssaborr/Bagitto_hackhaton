@@ -132,7 +132,10 @@ Douze services, aucun service supplémentaire, seuls `gateway` (API) et `grafana
    `replication_jobs`, libère le payload, et exécute lui-même le réplicateur d'archives : la
    boucle de l'API ne fait ni zstd, ni hachage lourd, ni PUT MinIO. Les index de `events` ont
    été réduits au seul `events_batch_hash` (recherche forensique par pseudonyme dans la fenêtre
-   de 24 h, ~70 ms avec `LIMIT 1001`) et un index BRIN couvre `received_at`. Mesure honnête de
+   de 24 h, ~70 ms avec `LIMIT 1001`) et un index BRIN couvre `received_at`. Les seuils
+   d'autovacuum des tables à fort turnover (`intake_batches`, `custody`, `replication_jobs`,
+   `archive_pending`) sont relevés par la migration 011 : le vacuum du TOAST des payloads
+   libérés ne crée plus de rafales d'I/O toutes les quelques centaines de lots. Mesure honnête de
    l'essai A à 15 000 événements/s offerts pendant 60 s sur cette architecture (seed fraîche
    778017) : **1 800/1 800 lots acceptés en `202`, zéro `500`, zéro lot légitime perdu**, débit
    soutenu **15 002,5 événements/s**, client p50/p95/p99 **38,1 / 403,3 / 1 263,2 ms**, serveur
