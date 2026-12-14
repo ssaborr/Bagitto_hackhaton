@@ -25,12 +25,12 @@ EVENTS = [
         "src_ip_pseudo": "6b2ce2fad1326e0a",
         "dst_ip_pseudo": "c67ebdbf6a6fce19",
         "actor_pseudo": "d4588c15bb5f2431",
-        "leaf_index": 0,
-        "leaf_hash": LEAVES[0],
-        "private": {"nonce": "AA==", "ciphertext": "BB==", "key_ref": "cc", "alg": "AES-256-GCM"},
-        "erased": False,
     }
 ]
+PRIVATE = (
+    b'{"fd48de803be8b892":{"alg":"AES-256-GCM+zlib",'
+    b'"ciphertext":"BB==","key_ref":"cc","nonce":"AA=="}}'
+)
 ARGS = dict(
     batch_id=BATCH_ID,
     created_at_raw="2026-12-14T12:00:00Z",
@@ -47,6 +47,7 @@ ARGS = dict(
     current_hash="c" * 64,
     leaves=LEAVES,
     events=EVENTS,
+    private=PRIVATE,
 )
 
 
@@ -69,7 +70,7 @@ def test_manual_envelope_is_canonical_json():
 def test_envelope_and_manifest_are_consistent():
     data, sha = build_archive_object(**ARGS)
     envelope = json.loads(data.decode("utf-8"))
-    assert envelope["format"] == "hk2026.archive.v1"
+    assert envelope["format"] == "hk2026.archive.v2"
     batch = envelope["batch"]
     manifest = envelope["manifest"]
     assert batch["batch_id"] == BATCH_ID
@@ -78,6 +79,9 @@ def test_envelope_and_manifest_are_consistent():
     assert manifest["merkle_root"] == "b" * 64
     assert manifest["batch_sha256"] == hklib.sha256_hex(hklib.canonical_json(batch))
     assert manifest["redaction"] == "irreversible-before-storage"
+    assert envelope["private"]["fd48de803be8b892"]["alg"] == "AES-256-GCM+zlib"
+    log = batch["logs"][0]
+    assert "private" not in log and "leaf_hash" not in log and "erased" not in log
     assert sha == hashlib.sha256(data).hexdigest()
 
 

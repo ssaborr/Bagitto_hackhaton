@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .config import MAX_BATCH_EVENTS
+from .fastjson import loads_fast
 
 BATCH_KEYS = {
     "batch_id",
@@ -43,6 +44,8 @@ EVENT_KEYS = {
     "free_text",
     "event_type",
 }
+BATCH_KEY_CHECK = frozenset(BATCH_KEYS)
+EVENT_KEY_CHECK = frozenset(EVENT_KEYS)
 EVENT_TYPES = {"normal", "ddos", "brute_force", "sqli", "secret_leak"}
 SOURCE_TYPES = {"http", "ssh", "db"}
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
@@ -62,12 +65,16 @@ class ParsedBatch:
     created_at: datetime
     source_module: str
     public_key: str
+    public_key_der: bytes
     payload_hash: str
     signature: str
+    signature_der: bytes
     pow_challenge: str
     pow_nonce: int
     pow_difficulty: int
     logs: list[dict[str, Any]]
+    log_ids: list[uuid.UUID]
+    event_times: list[datetime]
 
 
 def _reject_constant(value: str) -> Any:
@@ -76,14 +83,12 @@ def _reject_constant(value: str) -> Any:
 
 def loads_json(raw: bytes) -> Any:
     try:
-        text = raw.decode("utf-8")
+        return loads_fast(raw)
     except UnicodeDecodeError as exc:
         raise StructureError("corps non UTF-8") from exc
-    try:
-        return json.loads(text, parse_constant=_reject_constant)
     except StructureError:
         raise
-    except (json.JSONDecodeError, ValueError) as exc:
+    except (json.JSONDecodeError, ValueError, TypeError) as exc:
         raise StructureError("JSON invalide") from exc
 
 
@@ -115,34 +120,39 @@ def _uuid(value: Any, name: str) -> uuid.UUID:
 def _datetime(value: Any, name: str) -> datetime:
     text = _str(value, name, 20, 64)
     try:
-        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if text.endswith("Z"):
+            parsed = datetime.fromisoformat(text[:-1] + "+00:00")
+        else:
+            parsed = datetime.fromisoformat(text)
     except ValueError as exc:
         raise StructureError(f"{name}: date ISO-8601 invalide") from exc
     if parsed.tzinfo is None:
         raise StructureError(f"{name}: fuseau horaire obligatoire")
+    if parsed.tzinfo is timezone.utc or parsed.utcoffset() == timezone.utc.utcoffset(None):
+        return parsed
     return parsed.astimezone(timezone.utc)
 
 
-def _b64(value: Any, name: str, minimum: int, maximum: int) -> str:
+def _b64(value: Any, name: str, minimum: int, maximum: int) -> tuple[str, bytes]:
     text = _str(value, name, minimum, maximum)
     if not B64.fullmatch(text):
         raise StructureError(f"{name}: Base64 invalide")
     try:
-        base64.b64decode(text, validate=True)
+        raw = base64.b64decode(text, validate=True)
     except Exception as exc:  # noqa: BLE001
         raise StructureError(f"{name}: Base64 invalide") from exc
-    return text
+    return text, raw
 
 
-def validate_event(event: Any, index: int) -> None:
+def validate_event(event: Any, index: int) -> tuple[uuid.UUID, datetime]:
     prefix = f"logs[{index}]"
     if not isinstance(event, dict):
         raise StructureError(f"{prefix}: objet attendu")
-    if set(event) != EVENT_KEYS:
+    if event.keys() != EVENT_KEY_CHECK:
         raise StructureError(f"{prefix}: clés non conformes")
 
-    _uuid(event["log_id"], f"{prefix}.log_id")
-    _datetime(event["timestamp"], f"{prefix}.timestamp")
+    log_id = _uuid(event["log_id"], f"{prefix}.log_id")
+    timestamp = _datetime(event["timestamp"], f"{prefix}.timestamp")
     if event["source_type"] not in SOURCE_TYPES:
         raise StructureError(f"{prefix}.source_type: valeur inconnue")
     _str(event["source_node"], f"{prefix}.source_node", 1, 64)
@@ -151,44 +161,54 @@ def validate_event(event: Any, index: int) -> None:
     _str(event["subject_id"], f"{prefix}.subject_id", 1, 128)
     _str(event["actor"], f"{prefix}.actor", 1, 128)
     _str(event["action"], f"{prefix}.action", 1, 512)
-    _type(event["status"], int, f"{prefix}.status")
-    if not (0 <= event["status"] <= 599):
+    status = event["status"]
+    if type(status) is not int:
+        raise StructureError(f"{prefix}.status: entier attendu")
+    if not (0 <= status <= 599):
         raise StructureError(f"{prefix}.status: hors bornes")
     _str(event["free_text"], f"{prefix}.free_text", 0, 4096)
     if event["event_type"] not in EVENT_TYPES:
         raise StructureError(f"{prefix}.event_type: valeur inconnue")
+    return log_id, timestamp
 
 
 def validate_batch(payload: Any) -> ParsedBatch:
     if not isinstance(payload, dict):
         raise StructureError("lot: objet attendu")
-    if set(payload) != BATCH_KEYS:
+    if payload.keys() != BATCH_KEY_CHECK:
         raise StructureError("lot: clés non conformes")
 
     batch_id = _uuid(payload["batch_id"], "batch_id")
     created_at_raw = _str(payload["created_at"], "created_at", 20, 64)
     created_at = _datetime(payload["created_at"], "created_at")
     source_module = _str(payload["source_module"], "source_module", 1, 64)
-    public_key = _b64(payload["public_key"], "public_key", 80, 1024)
+    public_key, public_key_der = _b64(payload["public_key"], "public_key", 80, 1024)
     payload_hash = payload["payload_hash"]
-    _type(payload_hash, str, "payload_hash")
-    if not HEX64.fullmatch(payload_hash):
+    if type(payload_hash) is not str or not HEX64.fullmatch(payload_hash):
         raise StructureError("payload_hash: SHA-256 hexadécimal minuscule attendu")
-    signature = _b64(payload["signature"], "signature", 80, 256)
+    signature, signature_der = _b64(payload["signature"], "signature", 80, 256)
     pow_challenge = _str(payload["pow_challenge"], "pow_challenge", 8, 128)
-    _type(payload["pow_nonce"], int, "pow_nonce")
-    if payload["pow_nonce"] < 0:
+    pow_nonce = payload["pow_nonce"]
+    if type(pow_nonce) is not int:
+        raise StructureError("pow_nonce: entier attendu")
+    if pow_nonce < 0:
         raise StructureError("pow_nonce: négatif")
-    _type(payload["pow_difficulty"], int, "pow_difficulty")
-    if payload["pow_difficulty"] not in (6, 8):
+    pow_difficulty = payload["pow_difficulty"]
+    if type(pow_difficulty) is not int:
+        raise StructureError("pow_difficulty: entier attendu")
+    if pow_difficulty not in (6, 8):
         raise StructureError("pow_difficulty: 6 ou 8 attendu")
     logs = payload["logs"]
     if not isinstance(logs, list):
         raise StructureError("logs: tableau attendu")
     if not (1 <= len(logs) <= MAX_BATCH_EVENTS):
         raise StructureError("logs: 1 à 500 événements attendus")
+    log_ids: list[uuid.UUID] = []
+    event_times: list[datetime] = []
     for index, event in enumerate(logs):
-        validate_event(event, index)
+        log_id, timestamp = validate_event(event, index)
+        log_ids.append(log_id)
+        event_times.append(timestamp)
 
     return ParsedBatch(
         raw=payload,
@@ -197,12 +217,16 @@ def validate_batch(payload: Any) -> ParsedBatch:
         created_at=created_at,
         source_module=source_module,
         public_key=public_key,
+        public_key_der=public_key_der,
         payload_hash=payload_hash,
         signature=signature,
+        signature_der=signature_der,
         pow_challenge=pow_challenge,
-        pow_nonce=payload["pow_nonce"],
-        pow_difficulty=payload["pow_difficulty"],
+        pow_nonce=pow_nonce,
+        pow_difficulty=pow_difficulty,
         logs=logs,
+        log_ids=log_ids,
+        event_times=event_times,
     )
 
 

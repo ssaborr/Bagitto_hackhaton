@@ -43,6 +43,7 @@ from .ingest import router as ingest_router
 from .integrity import IntegrityVerifier
 from .integrity import router as integrity_router
 from .metrics import init_metrics, metrics
+from .writer import CommitWriter
 
 
 def _iso_now() -> str:
@@ -136,6 +137,10 @@ async def lifespan(app: FastAPI):
 
     app.state.db = await _open_database(settings)
     await _wait_for_database(app)
+    # One dedicated writer owns the custody chain; request handlers never hold
+    # a pool connection while waiting for the commit.
+    app.state.writer = CommitWriter(settings.db_dsn)
+    await app.state.writer.start()
 
     app.state.minio = {
         node: Minio(
@@ -178,6 +183,20 @@ async def lifespan(app: FastAPI):
         asyncio.create_task(app.state.verifier.run_forever(), name="integrity-verifier"),
         asyncio.create_task(retention_loop(app), name="retention-cleanup"),
     ]
+
+    # The ingest path allocates hundreds of thousands of short-lived objects per
+    # second (one dict/list tree per received event).  With the CPython default
+    # threshold (700 net allocations) the cyclic collector runs hundreds of
+    # times per second and periodically promotes survivors into a gen-2 scan,
+    # which shows up directly in the A-trial p99.  Freeze startup objects and
+    # collect much less often; reference counting still frees the per-batch
+    # trees immediately, so memory stays flat in the 1.5 GiB limit.
+    import gc
+
+    gc.collect()
+    gc.freeze()
+    gc.set_threshold(100_000, 50, 100)
+
     try:
         yield
     finally:
@@ -185,6 +204,7 @@ async def lifespan(app: FastAPI):
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         await app.state.archive_worker.stop()
+        await app.state.writer.stop()
         if isinstance(app.state.db, AsyncConnectionPool):
             await app.state.db.close()
 

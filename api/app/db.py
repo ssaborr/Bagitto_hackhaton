@@ -163,14 +163,18 @@ async def audit(
         return False
 
 
-async def recompute_custody_chain(conn) -> tuple[bool, int]:
-    cur = await conn.execute(
-        "SELECT previous_hash, batch_id, payload_hash, merkle_root, created_at, "
-        "source_module, pow_nonce, pow_difficulty, current_hash "
-        "FROM custody ORDER BY seq ASC"
-    )
-    rows = await cur.fetchall()
-    previous = GENESIS
+_CUSTODY_COLUMNS = (
+    "previous_hash, batch_id, payload_hash, merkle_root, created_at, "
+    "source_module, pow_nonce, pow_difficulty, current_hash"
+)
+_AUDIT_COLUMNS = (
+    "action, role, case_id, reason, result, details, previous_hash, current_hash"
+)
+
+
+def verify_custody_rows(rows, anchor: str = GENESIS) -> tuple[bool, int]:
+    """Pure verification loop (runs in a thread for long chains)."""
+    previous = anchor
     for row in rows:
         (stored_previous, batch_id, payload_hash, merkle_root, created_at,
          source_module, pow_nonce, pow_difficulty, stored_current) = row
@@ -192,13 +196,8 @@ async def recompute_custody_chain(conn) -> tuple[bool, int]:
     return True, len(rows)
 
 
-async def recompute_audit_chain(conn) -> tuple[bool, int]:
-    cur = await conn.execute(
-        "SELECT action, role, case_id, reason, result, details, previous_hash, current_hash "
-        "FROM audit_log ORDER BY seq ASC"
-    )
-    rows = await cur.fetchall()
-    previous = GENESIS
+def verify_audit_rows(rows, anchor: str = GENESIS) -> tuple[bool, int]:
+    previous = anchor
     for row in rows:
         action, role, case_id, reason, result, details, stored_previous, stored_current = row
         if stored_previous != previous:
@@ -219,24 +218,140 @@ async def recompute_audit_chain(conn) -> tuple[bool, int]:
     return True, len(rows)
 
 
-async def insert_events_bulk(conn, rows: list[tuple]) -> None:
-    """COPY the batch into events.
+async def recompute_custody_chain(conn) -> tuple[bool, int]:
+    cur = await conn.execute(
+        f"SELECT {_CUSTODY_COLUMNS} FROM custody ORDER BY seq ASC"
+    )
+    rows = await cur.fetchall()
+    return verify_custody_rows(rows)
 
-    Measured on the target image, COPY costs ~11 ms for a 500-event batch
-    against ~31 ms for a 16-array ``unnest`` INSERT; the gap is psycopg's
-    parameter encoding of thousands of array elements.  COPY keeps the Hot
-    transaction short, which is what lets the custody lock sustain the target
-    ingest rate.
+
+async def recompute_audit_chain(conn) -> tuple[bool, int]:
+    cur = await conn.execute(
+        f"SELECT {_AUDIT_COLUMNS} FROM audit_log ORDER BY seq ASC"
+    )
+    rows = await cur.fetchall()
+    return verify_audit_rows(rows)
+
+
+async def recompute_custody_tail(conn, limit: int = 200) -> tuple[bool, int]:
+    """Verify the last ``limit`` custody links plus their anchoring link.
+
+    The extra row before the window supplies the anchor hash, so the checked
+    tail is contiguous with the rest of the chain.  A full pass still runs
+    periodically; this is the cheap per-10s health check.
     """
+    cur = await conn.execute(
+        f"SELECT {_CUSTODY_COLUMNS} FROM ("
+        f"  SELECT seq, {_CUSTODY_COLUMNS} FROM custody ORDER BY seq DESC LIMIT %s"
+        f") tail ORDER BY seq ASC",
+        (max(1, int(limit)) + 1,),
+    )
+    rows = await cur.fetchall()
+    if not rows:
+        return True, 0
+    anchor = GENESIS if len(rows) <= limit else rows[0][8]
+    window = rows if len(rows) <= limit else rows[1:]
+    ok, _ = verify_custody_rows(window, anchor)
+    return ok, len(window)
+
+
+async def recompute_audit_tail(conn, limit: int = 200) -> tuple[bool, int]:
+    cur = await conn.execute(
+        f"SELECT {_AUDIT_COLUMNS} FROM ("
+        f"  SELECT seq, {_AUDIT_COLUMNS} FROM audit_log ORDER BY seq DESC LIMIT %s"
+        f") tail ORDER BY seq ASC",
+        (max(1, int(limit)) + 1,),
+    )
+    rows = await cur.fetchall()
+    if not rows:
+        return True, 0
+    anchor = GENESIS if len(rows) <= limit else rows[0][7]
+    window = rows if len(rows) <= limit else rows[1:]
+    ok, _ = verify_audit_rows(window, anchor)
+    return ok, len(window)
+
+
+async def fetch_existing_batches(conn, batch_ids) -> set:
+    """Batch ids already present in the custody chain (replay detection)."""
+    ids = list(batch_ids)
+    if not ids:
+        return set()
+    cur = await conn.execute(
+        "SELECT batch_id FROM custody WHERE batch_id = ANY(%s)", (ids,)
+    )
+    return {row[0] for row in await cur.fetchall()}
+
+
+async def fetch_custody_head(conn) -> str:
+    cur = await conn.execute(
+        "SELECT current_hash FROM custody ORDER BY seq DESC LIMIT 1"
+    )
+    row = await cur.fetchone()
+    return row[0] if row else GENESIS
+
+
+async def insert_rejections_bulk(conn, rows: list[tuple]) -> None:
+    """Persist a group of refusals with one round trip (row = 4-tuple)."""
     if not rows:
         return
-    sql = (
-        "COPY events (received_at, log_id, batch_id, event_ts, source_type, "
-        "source_node, src_ip_pseudo, dst_ip_pseudo, subject_pseudo, actor_pseudo, "
-        "action, status, event_type, content_masked, leaf_index, leaf_hash) FROM STDIN"
-    )
     async with conn.cursor() as cur:
-        async with cur.copy(sql) as copy:
+        await cur.executemany(
+            "INSERT INTO rejections (batch_id, sender_pseudo, cause, http_code) "
+            "VALUES (%s, %s, %s, %s)",
+            rows,
+        )
+
+
+EVENTS_COPY_SQL = (
+    "COPY events (received_at, log_id, batch_id, event_ts, source_type, "
+    "source_node, src_ip_pseudo, dst_ip_pseudo, subject_pseudo, actor_pseudo, "
+    "action, status, event_type, content_masked, leaf_index, leaf_hash) "
+    "FROM STDIN WITH (FORMAT text)"
+)
+
+
+def copy_field(value: str) -> str:
+    """Escape one text field for PostgreSQL's text COPY format.
+
+    Only client-controlled fields (action, free text, source node) need this;
+    UUIDs, timestamps, pseudonyms, hashes and integers are already safe.  A NUL
+    cannot be represented by text COPY at all and is dropped from the stored
+    copy (the archive keeps the canonical value).
+    """
+    if "\x00" in value:
+        value = value.replace("\x00", "")
+    if "\\" in value or "\t" in value or "\n" in value or "\r" in value:
+        return (
+            value.replace("\\", "\\\\")
+            .replace("\t", "\\t")
+            .replace("\n", "\\n")
+            .replace("\r", "\\r")
+        )
+    return value
+
+
+async def insert_events_copy(conn, block: bytes) -> None:
+    """Send a prebuilt text COPY block (all accepted rows of one group).
+
+    Building the block once in the request replaces hundreds of per-row
+    psycopg adaptations and awaits.  Measured on the target image: ~2 ms of
+    Python to build 500 lines and ~10 ms of server COPY, versus ~16 ms for
+    ``write_row`` plus its adaptation overhead.
+    """
+    if not block:
+        return
+    async with conn.cursor() as cur:
+        async with cur.copy(EVENTS_COPY_SQL) as copy:
+            await copy.write(block)
+
+
+async def insert_events_bulk(conn, rows: list[tuple]) -> None:
+    """Legacy per-row COPY helper kept for probes and tests."""
+    if not rows:
+        return
+    async with conn.cursor() as cur:
+        async with cur.copy(EVENTS_COPY_SQL) as copy:
             for row in rows:
                 await copy.write_row(row)
 
@@ -254,40 +369,86 @@ async def insert_private_bulk(conn, rows: list[tuple]) -> None:
     await conn.execute(sql, [list(column) for column in zip(*rows)])
 
 
-async def insert_custody(conn, values: dict[str, Any]) -> None:
+CUSTODY_INSERT_PREFIX = (
+    "INSERT INTO custody "
+    "(batch_id, source_module, key_fingerprint, created_at, received_at, event_count, "
+    "payload_hash, merkle_root, previous_hash, current_hash, signature_valid, pow_nonce, "
+    "pow_difficulty, required_difficulty, storage, integrity_status, archive_sha256, "
+    "archive_size, merkle_leaves_bytes) VALUES "
+)
+
+
+def _custody_row(values: dict[str, Any]) -> tuple:
     # Merkle leaves are packed as raw 32-byte digests in a bytea column: a
     # 500-event batch costs 16 KiB instead of ~34 KiB of JSONB plus its parse
     # and TOAST work.  `merkle_leaves` (JSONB) stays in the schema for the
     # provided tooling, but the Hot path no longer materializes it.
-    await conn.execute(
-        "INSERT INTO custody "
-        "(batch_id, source_module, key_fingerprint, created_at, received_at, event_count, "
-        "payload_hash, merkle_root, previous_hash, current_hash, signature_valid, pow_nonce, "
-        "pow_difficulty, required_difficulty, storage, integrity_status, archive_sha256, "
-        "archive_size, merkle_leaves_bytes) "
-        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
-        (
-            values["batch_id"],
-            values["source_module"],
-            values["key_fingerprint"],
-            values["created_at"],
-            values["received_at"],
-            values["event_count"],
-            values["payload_hash"],
-            values["merkle_root"],
-            values["previous_hash"],
-            values["current_hash"],
-            True,
-            values["pow_nonce"],
-            values["pow_difficulty"],
-            values["required_difficulty"],
-            Jsonb({}),
-            "pending",
-            values["archive_sha256"],
-            values["archive_size"],
-            values["leaves_bytes"],
-        ),
+    return (
+        values["batch_id"],
+        values["source_module"],
+        values["key_fingerprint"],
+        values["created_at"],
+        values["received_at"],
+        values["event_count"],
+        values["payload_hash"],
+        values["merkle_root"],
+        values["previous_hash"],
+        values["current_hash"],
+        True,
+        values["pow_nonce"],
+        values["pow_difficulty"],
+        values["required_difficulty"],
+        Jsonb({}),
+        "pending",
+        values["archive_sha256"],
+        values["archive_size"],
+        values["leaves_bytes"],
     )
+
+
+async def insert_custody(conn, values: dict[str, Any]) -> None:
+    await conn.execute(
+        CUSTODY_INSERT_PREFIX + "(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+        _custody_row(values),
+    )
+
+
+async def insert_custody_bulk(conn, values_list: list[dict[str, Any]]) -> None:
+    """Insert all custody links of a group in one round trip, in chain order."""
+    if not values_list:
+        return
+    row_sql = "(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+    sql = CUSTODY_INSERT_PREFIX + ",".join([row_sql] * len(values_list))
+    params = [value for values in values_list for value in _custody_row(values)]
+    await conn.execute(sql, params)
+
+
+ARCHIVE_ZLIB_LEVEL = 3
+ARCHIVE_ZSTD_LEVEL = 1
+
+try:  # Vendored wheel in the API image; zlib fallback keeps bare interpreters working.
+    import zstandard as _zstd
+except ImportError:  # pragma: no cover
+    _zstd = None
+
+
+def pack_archive_bytes(object_bytes: bytes) -> tuple[bytes, bool]:
+    """Compress the staged WORM bytes for the durable outbox.
+
+    Zstandard level 1 on a real 450 KiB archive object takes ~1.1 ms and
+    yields ~171 KiB, versus ~7 ms / ~205 KiB for zlib level 3.  The replicator
+    is the only reader, and it accepts both formats (it tries zstd first, then
+    zlib), so old staged rows survive an upgrade.  Incompressible objects are
+    stored raw.
+    """
+    raw = bytes(object_bytes)
+    if _zstd is not None:
+        packed = _zstd.ZstdCompressor(level=ARCHIVE_ZSTD_LEVEL).compress(raw)
+    else:  # pragma: no cover
+        packed = zlib.compress(raw, ARCHIVE_ZLIB_LEVEL)
+    if len(packed) >= len(raw):
+        return raw, False
+    return packed, True
 
 
 async def insert_archive_pending(
@@ -300,12 +461,7 @@ async def insert_archive_pending(
     size_bytes: int,
     created_at: datetime,
 ) -> None:
-    raw = bytes(object_bytes)
-    packed = zlib.compress(raw, 1)
-    if len(packed) >= len(raw):
-        packed, is_compressed = raw, False
-    else:
-        is_compressed = True
+    packed, is_compressed = pack_archive_bytes(object_bytes)
     await conn.execute(
         "INSERT INTO archive_pending "
         "(batch_id, object_key, object_bytes, archive_sha256, size_bytes, created_at, compressed) "
@@ -322,6 +478,20 @@ async def insert_archive_pending(
     )
 
 
+async def insert_archive_pending_bulk(conn, rows: list[tuple]) -> None:
+    """Insert pre-packed outbox rows: (batch_id, key, packed, sha, size, at, compressed)."""
+    if not rows:
+        return
+    row_sql = "(%s, %s, %s, %s, %s, %s, %s)"
+    sql = (
+        "INSERT INTO archive_pending "
+        "(batch_id, object_key, object_bytes, archive_sha256, size_bytes, created_at, compressed) "
+        "VALUES " + ",".join([row_sql] * len(rows))
+    )
+    params = [value for row in rows for value in row]
+    await conn.execute(sql, params)
+
+
 async def insert_replication_jobs(conn, batch_id, created_at: datetime, nodes=("n1", "n2", "n3")) -> None:
     values = ",".join(["(%s, %s, 'pending', %s)"] * len(nodes))
     params: list[Any] = []
@@ -331,6 +501,20 @@ async def insert_replication_jobs(conn, batch_id, created_at: datetime, nodes=("
         "INSERT INTO replication_jobs (batch_id, node, status, next_attempt_at) "
         f"VALUES {values}",
         params,
+    )
+
+
+async def insert_replication_jobs_bulk(
+    conn, batch_ids: list, created_at: datetime, nodes=("n1", "n2", "n3")
+) -> None:
+    if not batch_ids:
+        return
+    await conn.execute(
+        "INSERT INTO replication_jobs (batch_id, node, status, next_attempt_at) "
+        "SELECT b.batch_id, n.node, 'pending', %s "
+        "FROM unnest(%s::uuid[]) AS b(batch_id) "
+        "CROSS JOIN unnest(%s::text[]) AS n(node)",
+        (created_at, list(batch_ids), list(nodes)),
     )
 
 

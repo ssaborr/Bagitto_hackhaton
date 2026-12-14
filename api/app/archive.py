@@ -19,6 +19,7 @@ import hashlib
 import io
 import json
 import zlib
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
@@ -31,6 +32,7 @@ from .config import (
     NODES,
     Settings,
 )
+from .fastjson import archive_event_bytes, quoted_ascii, string as json_string
 from .metrics import metrics
 
 MAX_JOB_BATCH = 60
@@ -45,7 +47,58 @@ def object_sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def build_archive_object(
+def _unpack_archive_bytes(raw: bytes) -> bytes:
+    """Decode a staged outbox blob: zstd (current) or zlib (older rows)."""
+    try:
+        import zstandard
+
+        return zstandard.ZstdDecompressor().decompress(raw, max_output_size=64 * 1024 * 1024)
+    except Exception:  # noqa: BLE001 - fall back to the legacy zlib format
+        return zlib.decompress(raw)
+
+
+@dataclass(slots=True)
+class PreparedArchive:
+    """Everything in the archive object except the two chain hashes.
+
+    The request path serializes the 500 events and the encrypted per-subject
+    envelopes once and splits the batch and manifest documents around the
+    ``current_hash``/``previous_hash`` slots.  The group-commit writer only
+    splices the 64-byte hashes into these byte fragments and hashes the result;
+    it never re-serializes events.
+    """
+
+    batch_id: str
+    object_key: str
+    batch_head: bytes
+    batch_mid: bytes
+    batch_tail: bytes
+    manifest_a: bytes
+    manifest_b: bytes
+    manifest_c: bytes
+    manifest_d: bytes
+    private: bytes = b"{}"
+
+    def finalize(self, previous_hash: str, current_hash: str) -> tuple[bytes, str]:
+        current = current_hash.encode("ascii")
+        previous = previous_hash.encode("ascii")
+        batch_bytes = (
+            self.batch_head + current + self.batch_mid + previous + self.batch_tail
+        )
+        batch_sha = hashlib.sha256(batch_bytes).hexdigest().encode("ascii")
+        manifest_bytes = (
+            self.manifest_a + batch_sha + self.manifest_b + current
+            + self.manifest_c + previous + self.manifest_d
+        )
+        data = (
+            b'{"batch":' + batch_bytes
+            + b',"format":"hk2026.archive.v2","manifest":' + manifest_bytes
+            + b',"private":' + self.private + b"}"
+        )
+        return data, hashlib.sha256(data).hexdigest()
+
+
+def prepare_archive_object(
     *,
     batch_id: str,
     created_at_raw: str,
@@ -58,65 +111,139 @@ def build_archive_object(
     pow_nonce: int,
     pow_difficulty: int,
     required_difficulty: int,
+    leaves: list[str],
+    event_bytes: list[bytes],
+    private: bytes = b"{}",
+) -> PreparedArchive:
+    """Build the request-time fragments of the archive object."""
+    received_at_iso = received_at.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    object_key = archive_object_key(batch_id)
+    json_batch_id = json_string(batch_id)
+    json_created_at = json_string(created_at_raw)
+    json_received_at = json_string(received_at_iso)
+    json_source_module = json_string(source_module)
+    json_object_key = json_string(object_key)
+    # Merkle leaves are lower-case hex digests.
+    json_leaves = b"[" + b",".join(quoted_ascii(leaf) for leaf in leaves) + b"]"
+    fp = key_fingerprint.encode("ascii")
+    mr = merkle_root.encode("ascii")
+    ph = payload_hash.encode("ascii")
+    count = str(event_count).encode("ascii")
+    nonce = str(pow_nonce).encode("ascii")
+    difficulty = str(pow_difficulty).encode("ascii")
+    required = str(required_difficulty).encode("ascii")
+
+    batch_head = (
+        b'{"batch_id":' + json_batch_id
+        + b',"created_at":' + json_created_at
+        + b',"current_hash":"'
+    )
+    batch_mid = (
+        b'","event_count":' + count
+        + b',"key_fingerprint":"' + fp + b'"'
+        + b',"logs":[' + b",".join(event_bytes) + b"]"
+        + b',"merkle_root":"' + mr + b'"'
+        + b',"payload_hash":"' + ph + b'"'
+        + b',"pow_difficulty":' + difficulty
+        + b',"pow_nonce":' + nonce
+        + b',"previous_hash":"'
+    )
+    batch_tail = (
+        b'","received_at":' + json_received_at
+        + b',"required_difficulty":' + required
+        + b',"source_module":' + json_source_module
+        + b"}"
+    )
+    manifest_a = (
+        b'{"batch_id":' + json_batch_id
+        + b',"batch_sha256":"'
+    )
+    manifest_b = (
+        b'","created_at":' + json_created_at
+        + b',"current_hash":"'
+    )
+    manifest_c = (
+        b'","event_count":' + count
+        + b',"format":"hk2026.manifest.v1"'
+        + b',"key_fingerprint":"' + fp + b'"'
+        + b',"leaves":' + json_leaves
+        + b',"merkle_root":"' + mr + b'"'
+        + b',"object_key":' + json_object_key
+        + b',"payload_hash":"' + ph + b'"'
+        + b',"pow_difficulty":' + difficulty
+        + b',"pow_nonce":' + nonce
+        + b',"previous_hash":"'
+    )
+    manifest_d = (
+        b'","received_at":' + json_received_at
+        + b',"redaction":"irreversible-before-storage"'
+        + b',"required_difficulty":' + required
+        + b',"source_module":' + json_source_module
+        + b"}"
+    )
+    return PreparedArchive(
+        batch_id=batch_id,
+        object_key=object_key,
+        batch_head=batch_head,
+        batch_mid=batch_mid,
+        batch_tail=batch_tail,
+        manifest_a=manifest_a,
+        manifest_b=manifest_b,
+        manifest_c=manifest_c,
+        manifest_d=manifest_d,
+        private=bytes(private),
+    )
+
+
+def build_archive_object(
+    *,
+    batch_id: str,
+    created_at_raw: str,
+    source_module: str,
+    payload_hash: str,
+    merkle_root: str,
+    event_count: int,
+    received_at: datetime,
+    key_fingerprint: str,
+    pow_nonce: int,
+    pow_difficulty: int,
     previous_hash: str,
     current_hash: str,
+    required_difficulty: int,
     leaves: list[str],
     events: list[dict[str, Any]],
+    private: bytes = b"{}",
 ) -> tuple[bytes, str]:
     """Return the exact bytes written to every node and their SHA-256.
 
-    Nothing personal is in clear here: PII only appears inside AES-GCM
-    ciphertext, and free-text/action were redacted before this function is
-    called.  Leaves are over the raw received events, as required by the
-    contract; they are one-way hashes and do not reveal the payload.
+    Nothing personal is in clear here: PII only appears inside the per-subject
+    AES-GCM ciphertext of the ``private`` map, and free-text/action were
+    redacted before this function is called.  Leaves are over the raw received
+    events, as required by the contract; they are one-way hashes and do not
+    reveal the payload.
     """
-    batch_doc = {
-        "batch_id": batch_id,
-        "created_at": created_at_raw,
-        "source_module": source_module,
-        "payload_hash": payload_hash,
-        "merkle_root": merkle_root,
-        "event_count": event_count,
-        "received_at": received_at.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
-        "key_fingerprint": key_fingerprint,
-        "pow_nonce": pow_nonce,
-        "pow_difficulty": pow_difficulty,
-        "required_difficulty": required_difficulty,
-        "previous_hash": previous_hash,
-        "current_hash": current_hash,
-        "logs": events,
-    }
-    batch_bytes = hklib.canonical_json(batch_doc)
-    batch_sha = hklib.sha256_hex(batch_bytes)
-    manifest = {
-        "format": "hk2026.manifest.v1",
-        "object_key": archive_object_key(batch_id),
-        "batch_id": batch_id,
-        "source_module": source_module,
-        "created_at": created_at_raw,
-        "received_at": batch_doc["received_at"],
-        "event_count": event_count,
-        "payload_hash": payload_hash,
-        "merkle_root": merkle_root,
-        "leaves": leaves,
-        "batch_sha256": batch_sha,
-        "key_fingerprint": key_fingerprint,
-        "pow_nonce": pow_nonce,
-        "pow_difficulty": pow_difficulty,
-        "required_difficulty": required_difficulty,
-        "previous_hash": previous_hash,
-        "current_hash": current_hash,
-        "redaction": "irreversible-before-storage",
-    }
-    manifest_bytes = hklib.canonical_json(manifest)
-    # Keys of the envelope are sorted ("batch", "format", "manifest"), so the
-    # canonical envelope is exactly the concatenation of the two fragments.
-    # This avoids a second ~500 KB serialization on the hot path.
-    data = (
-        b'{"batch":' + batch_bytes
-        + b',"format":"hk2026.archive.v1","manifest":' + manifest_bytes + b"}"
+    prepared = prepare_archive_object(
+        batch_id=batch_id,
+        created_at_raw=created_at_raw,
+        source_module=source_module,
+        payload_hash=payload_hash,
+        merkle_root=merkle_root,
+        event_count=event_count,
+        received_at=received_at,
+        key_fingerprint=key_fingerprint,
+        pow_nonce=pow_nonce,
+        pow_difficulty=pow_difficulty,
+        required_difficulty=required_difficulty,
+        leaves=leaves,
+        event_bytes=[archive_event_bytes(event) for event in events],
+        private=private,
     )
-    return data, object_sha256(data)
+    return prepared.finalize(previous_hash, current_hash)
+
+
+def build_archive_event(event: dict[str, Any]) -> bytes:
+    """Canonical bytes of one cleaned archive event (request-time helper)."""
+    return archive_event_bytes(event)
 
 
 def private_envelope(data_key: bytes | None, log_id: str, payload: dict[str, Any]) -> dict[str, Any] | None:
@@ -199,6 +326,31 @@ def bucket_stats(client) -> tuple[int, int]:
 
 # --- asynchronous replicator --------------------------------------------------
 
+
+def _build_due_batches(
+    batch_ids: list[str],
+    blob_rows: dict[str, tuple],
+    jobs_by_batch: dict[str, list[dict[str, Any]]],
+) -> list[dict[str, Any]]:
+    batches: list[dict[str, Any]] = []
+    for batch_id in batch_ids:
+        blob = blob_rows.get(batch_id)
+        jobs = jobs_by_batch.get(batch_id) or []
+        if blob is None or not jobs:
+            continue
+        raw = bytes(blob[2])
+        batches.append(
+            {
+                "batch_id": batch_id,
+                "jobs": jobs,
+                "key": blob[1],
+                "data": _unpack_archive_bytes(raw) if blob[5] else raw,
+                "sha256": blob[3],
+                "size": int(blob[4]),
+            }
+        )
+    return batches
+
 class ArchiveWorker:
     """Copy each staged object to N1/N2/N3, grouped by batch.
 
@@ -240,11 +392,16 @@ class ArchiveWorker:
         if batches:
             semaphore = asyncio.Semaphore(6)
 
-            async def limited(batch: dict[str, Any]) -> None:
+            async def limited(batch: dict[str, Any]) -> Any:
                 async with semaphore:
-                    await self._process_batch(batch)
+                    return await self._replicate_batch(batch)
 
-            await asyncio.gather(*(limited(batch) for batch in batches), return_exceptions=True)
+            results = await asyncio.gather(
+                *(limited(batch) for batch in batches), return_exceptions=True
+            )
+            outcomes = [item for item in results if isinstance(item, tuple)]
+            if outcomes:
+                await self._apply_outcomes(outcomes)
             await update_replication_metrics(self.app)
             self._last_metrics = time.monotonic()
 
@@ -282,26 +439,14 @@ class ArchiveWorker:
                 {"id": row[0], "batch_id": row[1], "node": row[2], "attempts": int(row[3])}
             )
 
-        batches: list[dict[str, Any]] = []
-        for batch_id in batch_ids:
-            blob = blob_rows.get(batch_id)
-            jobs = jobs_by_batch.get(batch_id) or []
-            if blob is None or not jobs:
-                continue
-            raw = bytes(blob[2])
-            batches.append(
-                {
-                    "batch_id": batch_id,
-                    "jobs": jobs,
-                    "key": blob[1],
-                    "data": zlib.decompress(raw) if blob[5] else raw,
-                    "sha256": blob[3],
-                    "size": int(blob[4]),
-                }
-            )
-        return batches
+        # Decompressing up to 60 zstd blobs is CPU work that must not block the
+        # ingest event loop; one worker call decodes the whole tick.
+        return await asyncio.to_thread(
+            _build_due_batches, batch_ids, blob_rows, jobs_by_batch
+        )
 
-    async def _process_batch(self, batch: dict[str, Any]) -> None:
+    async def _replicate_batch(self, batch: dict[str, Any]) -> tuple:
+        """PUT one batch to its nodes; return the raw outcomes for the next commit."""
         outcomes = await asyncio.gather(
             *(self._process_node(batch, job) for job in batch["jobs"]),
             return_exceptions=True,
@@ -316,50 +461,84 @@ class ArchiveWorker:
                 done.append({"job": job, "info": info})
             else:
                 failed.append((job, error or "Error"))
-        if not done and not failed:
-            return
+        return batch, done, failed
+
+    async def _apply_outcomes(self, results: list[tuple]) -> None:
+        """Persist every tick's replication results in one transaction.
+
+        The archives themselves are already written (idempotent PUTs); this
+        transaction only records job status and drops the staged bytes.  Four
+        bulk statements cover the whole tick (one update for done jobs, one
+        unnest update for custody storage/etag, one for retries, one delete),
+        instead of three to four round trips per replicated batch: during a
+        15k events/s trial the worker replicates 30 batches/s and the per-row
+        loop alone competed with the hot commit writer for the 1 vCPU Hot
+        budget.  A lost commit merely causes an idempotent retry, so
+        `synchronous_commit=off` keeps fsync off the replicator path.
+        """
+        done_ids: list[int] = []
+        custody_batch_ids: list[str] = []
+        custody_storage: list[str] = []
+        custody_etags: list[str] = []
+        failed_ids: list[int] = []
+        failed_delays: list[int] = []
+        failed_errors: list[str] = []
+        pending_batches: list[str] = []
+        for batch, done, failed in results:
+            if done:
+                done_ids.extend(int(entry["job"]["id"]) for entry in done)
+                storage = {entry["job"]["node"]: entry["info"] for entry in done}
+                custody_batch_ids.append(batch["batch_id"])
+                custody_storage.append(
+                    json.dumps(storage, ensure_ascii=False, separators=(",", ":"))
+                )
+                custody_etags.append(
+                    next((entry["info"].get("etag") or None for entry in done), None)
+                )
+            for job, error in failed:
+                failed_ids.append(int(job["id"]))
+                failed_delays.append(min(5, 2 ** min(job["attempts"], 3)))
+                failed_errors.append((error or "Error")[:120])
+            pending_batches.append(batch["batch_id"])
         try:
             async with self.app.state.db.connection(timeout=4) as conn:
                 async with conn.transaction():
-                    if done:
+                    await conn.execute("SET LOCAL synchronous_commit = off")
+                    if done_ids:
                         await conn.execute(
                             "UPDATE replication_jobs SET status = 'done', attempts = attempts + 1, "
                             "updated_at = now(), last_error = NULL WHERE id = ANY(%s)",
-                            ([entry["job"]["id"] for entry in done],),
+                            (done_ids,),
                         )
-                        storage = {
-                            entry["job"]["node"]: entry["info"]
-                            for entry in done
-                        }
-                        first_etag = next(
-                            (entry["info"].get("etag") or None for entry in done), None
-                        )
+                    if custody_batch_ids:
                         await conn.execute(
-                            "UPDATE custody SET "
-                            "storage = coalesce(storage, '{}'::jsonb) || %s::jsonb, "
-                            "archive_etag = COALESCE(NULLIF(archive_etag, ''), %s), "
-                            "archive_last_modified = now() WHERE batch_id = %s",
-                            (
-                                json.dumps(storage, ensure_ascii=False, separators=(",", ":")),
-                                first_etag,
-                                batch["batch_id"],
-                            ),
+                            "UPDATE custody c SET "
+                            "storage = coalesce(c.storage, '{}'::jsonb) || s.storage::jsonb, "
+                            "archive_etag = COALESCE(NULLIF(c.archive_etag, ''), s.etag), "
+                            "archive_last_modified = now() "
+                            "FROM unnest(%s::uuid[], %s::text[], %s::text[]) "
+                            "     AS s(batch_id, storage, etag) "
+                            "WHERE c.batch_id = s.batch_id",
+                            (custody_batch_ids, custody_storage, custody_etags),
                         )
-                    for job, error in failed:
-                        delay = min(5, 2 ** min(job["attempts"], 3))
+                    if failed_ids:
                         await conn.execute(
-                            "UPDATE replication_jobs SET attempts = attempts + 1, "
-                            "next_attempt_at = now() + (%s * interval '1 second'), "
-                            "updated_at = now(), last_error = %s WHERE id = %s",
-                            (delay, error[:120], job["id"]),
+                            "UPDATE replication_jobs j SET attempts = j.attempts + 1, "
+                            "next_attempt_at = now() + (f.delay_s * interval '1 second'), "
+                            "updated_at = now(), last_error = f.err "
+                            "FROM unnest(%s::bigint[], %s::int[], %s::text[]) "
+                            "     AS f(id, delay_s, err) "
+                            "WHERE j.id = f.id",
+                            (failed_ids, failed_delays, failed_errors),
                         )
                     # The staged bytes are only needed while a copy is pending.
-                    await conn.execute(
-                        "DELETE FROM archive_pending p WHERE p.batch_id = %s "
-                        "AND NOT EXISTS (SELECT 1 FROM replication_jobs j "
-                        "                WHERE j.batch_id = p.batch_id AND j.status = 'pending')",
-                        (batch["batch_id"],),
-                    )
+                    if pending_batches:
+                        await conn.execute(
+                            "DELETE FROM archive_pending p WHERE p.batch_id = ANY(%s::uuid[]) "
+                            "AND NOT EXISTS (SELECT 1 FROM replication_jobs j "
+                            "                WHERE j.batch_id = p.batch_id AND j.status = 'pending')",
+                            (pending_batches,),
+                        )
         except Exception:  # noqa: BLE001 - objects are there; a retry will re-mark them
             pass
 
@@ -448,15 +627,21 @@ async def refresh_storage_stats(app, *, full: bool = True) -> None:
 
 
 async def storage_watch(app) -> None:
-    full = True
     ticks = 0
     while True:
         try:
+            # Listing every object on three nodes is a heavy, GIL-bound scan.
+            # It is only needed for /storage/status, so skip it while a load
+            # test is running and refresh every 10 s once the load stops.
+            try:
+                busy = app.state.pow_window.total > 0
+            except Exception:  # noqa: BLE001
+                busy = False
+            full = (ticks % 2 == 0) and not busy
             await refresh_storage_stats(app, full=full)
         except Exception:  # noqa: BLE001
             pass
         ticks += 1
-        full = ticks % 3 == 0
         await asyncio.sleep(5)
 
 

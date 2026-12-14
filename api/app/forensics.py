@@ -42,9 +42,11 @@ from .config import (
     Settings,
 )
 from .crypto import (
+    batch_aad,
     constant_time_eq,
     data_key_reference,
     decrypt_private,
+    decrypt_private_batch,
     invalidate_subject_key_cache,
     key_reference,
     load_subject_keys,
@@ -227,10 +229,13 @@ def _where(kind: str, query: str) -> tuple[str, tuple[Any, ...]]:
             (query, query, query, query, query, query),
         )
     if kind == "pseudonym":
+        # Must match the `events_pseudonym_gin` expression index exactly so a
+        # search on any of the four pseudonyms (subject, source, destination,
+        # actor) is one index scan instead of a sequential scan of Hot.
         return (
-            "(e.src_ip_pseudo = %s OR e.dst_ip_pseudo = %s "
-            "OR e.subject_pseudo = %s OR e.actor_pseudo = %s)",
-            (query, query, query, query),
+            "ARRAY[e.src_ip_pseudo, e.dst_ip_pseudo, e.subject_pseudo, e.actor_pseudo] "
+            "@> ARRAY[%s::text]",
+            (query,),
         )
     raise ValueError("unsupported query kind")
 
@@ -366,8 +371,34 @@ async def _archive_batch(app, batch_id: str) -> tuple[dict[str, Any], dict[str, 
     return None
 
 
-def _archive_result(custody: dict[str, Any], log: dict[str, Any]) -> dict[str, Any]:
+def _archive_result(
+    custody: dict[str, Any],
+    log: dict[str, Any],
+    index: int = 0,
+    private_map: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     log_id = str(log.get("log_id"))
+    leaf_index = int(log.get("leaf_index", index))
+    leaf_hash = log.get("leaf_hash") or ""
+    if not leaf_hash:
+        leaves = custody.get("merkle_leaves")
+        try:
+            if isinstance(leaves, (bytes, bytearray, memoryview)):
+                packed = bytes(leaves)
+                if (leaf_index + 1) * 32 <= len(packed):
+                    leaf_hash = packed[leaf_index * 32: (leaf_index + 1) * 32].hex()
+            elif isinstance(leaves, list) and leaf_index < len(leaves):
+                leaf_hash = str(leaves[leaf_index])
+        except Exception:  # noqa: BLE001 - malformed legacy row
+            leaf_hash = ""
+    archive_private = log.get("private")
+    archive_erased = bool(log.get("erased"))
+    if private_map is not None:
+        archive_private = private_map.get(log.get("subject_pseudo"))
+        archive_erased = archive_private is None
+        if archive_private is not None:
+            archive_private = dict(archive_private)
+            archive_private["compressed"] = True
     return {
         "log_id": log_id,
         "batch_id": custody["batch_id"],
@@ -382,8 +413,8 @@ def _archive_result(custody: dict[str, Any], log: dict[str, Any]) -> dict[str, A
         "status": log.get("status"),
         "event_type": log.get("event_type"),
         "content_masked": log.get("content"),
-        "leaf_index": int(log.get("leaf_index") or 0),
-        "leaf_hash": log.get("leaf_hash") or "",
+        "leaf_index": leaf_index,
+        "leaf_hash": leaf_hash,
         "source_module": custody.get("source_module"),
         "received_at": custody.get("received_at"),
         "event_count": custody.get("event_count"),
@@ -400,8 +431,8 @@ def _archive_result(custody: dict[str, Any], log: dict[str, Any]) -> dict[str, A
         "pow_difficulty": custody.get("pow_difficulty"),
         "required_difficulty": custody.get("required_difficulty"),
         "source": "archive",
-        "archive_private": log.get("private"),
-        "archive_erased": bool(log.get("erased")),
+        "archive_private": archive_private,
+        "archive_erased": archive_erased,
     }
 
 
@@ -432,20 +463,44 @@ def _content(doc: dict[str, Any]) -> str:
     return hklib.canonical_json(doc).decode("utf-8")
 
 
-async def _private_envelopes(app, items: list[dict[str, Any]]) -> dict[tuple[str, str], dict[str, Any]]:
+def _records_by_index(records: Any) -> dict[int, dict[str, Any]]:
+    """Turn ``[[index, src_ip, dst_ip, subject_id, actor], ...]`` into a map."""
+    result: dict[int, dict[str, Any]] = {}
+    for record in records or []:
+        try:
+            result[int(record[0])] = {
+                "src_ip": str(record[1]),
+                "dst_ip": str(record[2]),
+                "subject_id": str(record[3]),
+                "actor": str(record[4]),
+            }
+        except (TypeError, ValueError, IndexError):
+            continue
+    return result
+
+
+async def _private_envelopes(
+    app, items: list[dict[str, Any]]
+) -> tuple[dict[tuple[str, str], dict[str, Any]], dict[tuple[str, str], dict[str, Any]]]:
     """Locate the AES-GCM envelope for Hot results.
 
     Encrypted personal fields live once, in the WORM archive (the contract
     requires archived personal data to be encrypted under the per-subject key).
     The Hot table keeps only minimized pseudonyms, so a decryption reads the
     archive object and checks its SHA-256 against ``custody.archive_sha256``
-    before trusting it.  Rows written by older versions are still found in the
-    legacy ``event_private`` table.
+    before trusting it.
+
+    Returns ``(subject_envs, log_envs)``:
+    * ``subject_envs[(batch_id, subject_pseudo)]`` are archive-v2 per-subject
+      envelopes (compressed payload holding every event of that subject);
+    * ``log_envs[(batch_id, log_id)]`` are legacy v1 per-event envelopes and
+      rows from the old ``event_private`` table.
     """
     pairs = [(item["batch_id"], item["log_id"]) for item in items]
     if not pairs:
-        return {}
-    originals: dict[tuple[str, str], dict[str, Any]] = {}
+        return {}, {}
+    subject_envs: dict[tuple[str, str], dict[str, Any]] = {}
+    log_envs: dict[tuple[str, str], dict[str, Any]] = {}
     placeholders = ",".join(["(%s::uuid,%s::uuid)"] * len(pairs))
     params = [value for pair in pairs for value in pair]
     try:
@@ -459,40 +514,55 @@ async def _private_envelopes(app, items: list[dict[str, Any]]) -> dict[tuple[str
     except Exception:  # noqa: BLE001
         rows = []
     for row in rows:
-        originals[(row[0], row[1])] = {"nonce": bytes(row[2]), "ciphertext": bytes(row[3])}
+        log_envs[(row[0], row[1])] = {"nonce": bytes(row[2]), "ciphertext": bytes(row[3])}
 
-    missing = sorted({item["batch_id"] for item in items if (item["batch_id"], item["log_id"]) not in originals})
+    missing = sorted({item["batch_id"] for item in items if (item["batch_id"], item["log_id"]) not in log_envs})
     if not missing:
-        return originals
+        return subject_envs, log_envs
     semaphore = asyncio.Semaphore(6)
 
-    async def one(batch_id: str) -> dict[str, dict[str, Any]]:
+    async def one(batch_id: str) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
         async with semaphore:
             loaded = await _archive_batch(app, batch_id)
         if loaded is None:
-            return {}
+            return {}, {}
         _, envelope = loaded
-        found: dict[str, dict[str, Any]] = {}
+        found_subject: dict[str, dict[str, Any]] = {}
+        found_log: dict[str, dict[str, Any]] = {}
+        private_map = envelope.get("private")
+        if isinstance(private_map, dict):
+            for subject_pseudo, raw in private_map.items():
+                try:
+                    found_subject[str(subject_pseudo)] = {
+                        "nonce": base64.b64decode(raw.get("nonce") or ""),
+                        "ciphertext": base64.b64decode(raw.get("ciphertext") or ""),
+                        "compressed": True,
+                    }
+                except Exception:  # noqa: BLE001
+                    continue
         for log in (envelope.get("batch") or {}).get("logs") or []:
             private = log.get("private")
             if not private:
                 continue
             try:
-                found[str(log.get("log_id"))] = {
+                found_log[str(log.get("log_id"))] = {
                     "nonce": base64.b64decode(private.get("nonce") or ""),
                     "ciphertext": base64.b64decode(private.get("ciphertext") or ""),
                 }
             except Exception:  # noqa: BLE001
                 continue
-        return found
+        return found_subject, found_log
 
     loaded_batches = await asyncio.gather(*(one(batch_id) for batch_id in missing), return_exceptions=True)
-    for batch_id, found in zip(missing, loaded_batches):
-        if not isinstance(found, dict):
+    for batch_id, loaded in zip(missing, loaded_batches):
+        if isinstance(loaded, BaseException):
             continue
-        for log_id, envelope in found.items():
-            originals[(batch_id, log_id)] = envelope
-    return originals
+        found_subject, found_log = loaded
+        for subject_pseudo, envelope in found_subject.items():
+            subject_envs[(batch_id, subject_pseudo)] = envelope
+        for log_id, envelope in found_log.items():
+            log_envs[(batch_id, log_id)] = envelope
+    return subject_envs, log_envs
 
 
 async def _subject_states(app, pseudos: set[str]) -> dict[str, bool]:
@@ -611,8 +681,11 @@ async def forensics_search(request: Request):
         if loaded is not None:
             custody, envelope = loaded
             logs = (envelope.get("batch") or {}).get("logs") or []
-            for log in logs:
-                items.append(_archive_result(custody, log))
+            private_map = envelope.get("private")
+            if not isinstance(private_map, dict):
+                private_map = None
+            for index, log in enumerate(logs):
+                items.append(_archive_result(custody, log, index, private_map))
             total = len(items)
             if total > FORENSIC_TOTAL_MAX:
                 return await _deny(
@@ -647,10 +720,11 @@ async def forensics_search(request: Request):
     for item in items:
         item["erased"] = bool(item.get("archive_erased")) or states.get(item.get("subject_pseudo"), False)
 
-    envelopes: dict[tuple[str, str], dict[str, Any]] = {}
+    subject_envs: dict[tuple[str, str], dict[str, Any]] = {}
+    log_envs: dict[tuple[str, str], dict[str, Any]] = {}
     hot_items = [item for item in items if item["source"] == "hot"]
     if hot_items:
-        envelopes = await _private_envelopes(app, hot_items)
+        subject_envs, log_envs = await _private_envelopes(app, hot_items)
 
     keys: dict[str, bytes | None] = {}
     if granted:
@@ -658,6 +732,7 @@ async def forensics_search(request: Request):
 
     warnings: list[str] = []
     decrypted_any = False
+    decrypted_batches: dict[tuple[str, str], dict[int, dict[str, Any]]] = {}
     for item in items:
         masked = _masked_document(item)
         content = _content(masked)
@@ -666,23 +741,59 @@ async def forensics_search(request: Request):
         if requested and not granted:
             decryption_reason = "approval"
         elif granted:
-            envelope = envelopes.get((item["batch_id"], item["log_id"]))
+            subject_pseudo = item.get("subject_pseudo") or ""
+            envelope = subject_envs.get((item["batch_id"], subject_pseudo))
             if envelope is None and item.get("archive_private"):
                 try:
                     raw = item["archive_private"]
                     envelope = {
                         "nonce": base64.b64decode(raw.get("nonce") or ""),
                         "ciphertext": base64.b64decode(raw.get("ciphertext") or ""),
+                        "compressed": bool(raw.get("compressed")),
                     }
                 except Exception:  # noqa: BLE001
                     envelope = None
-            data_key = keys.get(item.get("subject_pseudo") or "")
+            if envelope is None:
+                envelope = log_envs.get((item["batch_id"], item["log_id"]))
+            data_key = keys.get(subject_pseudo)
             if item["erased"]:
                 decryption_reason = "erased"
             elif data_key is None:
                 decryption_reason = "unavailable"
             elif envelope is None:
                 decryption_reason = "expired"
+            elif envelope.get("compressed"):
+                cache_key = (item["batch_id"], subject_pseudo)
+                records = decrypted_batches.get(cache_key)
+                try:
+                    if records is None:
+                        records = _records_by_index(
+                            decrypt_private_batch(
+                                data_key,
+                                batch_aad(item["batch_id"], subject_pseudo),
+                                envelope["nonce"],
+                                envelope["ciphertext"],
+                            )
+                        )
+                        decrypted_batches[cache_key] = records
+                    record = records.get(int(item.get("leaf_index") or 0))
+                    if record is None:
+                        decryption_reason = "expired"
+                    else:
+                        payload = {
+                            "action": item.get("action"),
+                            "actor": record["actor"],
+                            "dst_ip": record["dst_ip"],
+                            "free_text": item.get("content_masked"),
+                            "src_ip": record["src_ip"],
+                            "subject_id": record["subject_id"],
+                            "pii": "clear",
+                        }
+                        content = _content(payload)
+                        decrypted = True
+                        decrypted_any = True
+                except Exception:  # noqa: BLE001
+                    decryption_reason = "key_destroyed_or_invalid"
             else:
                 try:
                     payload = decrypt_private(

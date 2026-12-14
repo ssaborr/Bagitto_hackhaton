@@ -1,11 +1,11 @@
-=== Validation finale (2026-12-14) ===
-Commande 1: python "<KIT>/validator-public/validate.py" --submission . --base-url http://localhost:19443
+=== Validation finale (2026-12-14, après optimisations performance) ===
+Commande 1: python "<KIT>/validator-public/validate.py" --submission . --base-url http://localhost:19443 --jury-token <token local>
 Sortie:
 [PASS] required_structure: complet
 [PASS] env_contract: variables absentes: []
 [PASS] no_obvious_secret_files: []
 [PASS] docker_compose_config: 12 services
-[PASS] compose_five_unique_roles: {"warm-n1": ["warm-n1"], "gateway": ["api"], "hot": ["hot"], "cold-n3": ["cold-n3"], "cold-n2": ["cold-n2"]}
+[PASS] compose_five_unique_roles: {"cold-n3": ["cold-n3"], "cold-n2": ["cold-n2"], "gateway": ["api"], "warm-n1": ["warm-n1"], "hot": ["hot"]}
 [PASS] compose_published_ports: [('api', '19443', 8080), ('grafana', '19300', 3000)]
 [PASS] live_health: HTTP 200; status=healthy
 [PASS] live_metrics: HTTP 200; absentes=[]

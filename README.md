@@ -10,7 +10,7 @@ l'effacement détruit la clé de chiffrement du sujet sans toucher aux preuves W
 ## Démarrer, arrêter, repartir de zéro
 
 Prérequis : Docker Desktop ou Docker Engine avec Compose, et les images du kit chargées.
-Aucune intervention manuelle n'est nécessaire au démarrage : les migrations 001 à 004 sont
+Aucune intervention manuelle n'est nécessaire au démarrage : les migrations 001 à 006 sont
 appliquées par TimescaleDB sur un volume vide, `storage-init` crée les buckets et les verrous
 WORM, puis l'API attend que Hot soit sain.
 
@@ -57,7 +57,9 @@ Douze services, aucun service supplémentaire, seuls `gateway` (API) et `grafana
    événements/s). Le lot accepté est minimisé, pseudonymisé, masqué, chiffré, puis écrit dans
    **une seule transaction Hot** : lignes `events`, maillon `custody`, objet en attente
    `archive_pending` et trois `replication_jobs`. Le `202` n'est renvoyé qu'après le commit ;
-   aucun appel MinIO n'a lieu avant.
+   aucun appel MinIO n'a lieu avant. Côté base, un écrivain unique (`CommitWriter`) regroupe les
+   lots déjà prêts en un commit groupé : verrou de chaîne pris une fois, `COPY` des événements,
+   insertions bulk et un seul `fsync`.
 2. **Archivage asynchrone.** Un worker unique consomme l'outbox durable et écrit un seul objet
    `batches/<batch_id>.json` sur N1, N2 et N3. L'objet contient le lot canonique **et** son
    manifeste embarqué (feuilles Merkle, hash, chaîne), donc les trois nœuds ont exactement le
@@ -113,13 +115,20 @@ Douze services, aucun service supplémentaire, seuls `gateway` (API) et `grafana
    de l'essai F, l'ingestion a répondu `202` avec N2 arrêté, N2 est apparu `unhealthy` en 1,51 s,
    puis le rattrapage a terminé en 5,83 s avec des comptes d'objets égaux. L'alternative
    synchrone aurait ajouté la latence des trois PUT et fait échouer l'ingestion pendant la panne.
-2. **Un seul worker uvicorn, plutôt que plusieurs processus.** La fenêtre PoW et l'état de
-   chaîne sont partagés sans coordination inter-processus, et les métriques ne sont pas
-   dupliquées. Mesure honnête de l'essai A à 15 000 événements/s offerts : **1 800/1 800 lots
-   acceptés en `202`, zéro `500`, zéro lot légitime perdu**, mais un débit soutenu d'environ
-   **7 020 à 7 683 événements/s** et un p99 d'environ **3,2 s**, donc l'objectif de 50 ms n'est
-   pas atteint. Un prototype à trois workers n'a pas amélioré la latence client à 5 000
-   événements/s et n'a pas été retenu.
+2. **Un seul worker uvicorn et un écrivain Hot unique, plutôt que plusieurs processus.** La
+   fenêtre PoW et l'état de chaîne sont partagés sans coordination inter-processus, et les
+   métriques ne sont pas dupliquées. Les écritures Hot passent par une seule connexion dédiée
+   (`CommitWriter`) qui prend le verrou de chaîne une fois par groupe, vérifie le rejeu, puis
+   écrit dans une transaction groupée : `COPY` des lignes `events`, insertions bulk
+   `custody`/`archive_pending`/`replication_jobs`, un seul `COMMIT`. Les index de `events` ont
+   été réduits au seul `events_batch_hash` (la recherche forensique par pseudonyme parcourt la
+   fenêtre de 24 h, mesurée à ~70 ms avec `LIMIT 1001`), ce qui a supprimé ~80 % du coût de
+   `COPY`. Mesure honnête de l'essai A à 15 000 événements/s offerts pendant 60 s (seed fraîche
+   992017) : **1 800/1 800 lots acceptés en `202`, zéro `500`, zéro lot légitime perdu**, débit
+   soutenu **14 991 événements/s**, p50 serveur **157 ms**, p99 serveur **985 ms** (client
+   p50/p99 176/956 ms), 362/1 800 requêtes ≤ 50 ms. L'objectif p99 ≤ 50 ms n'est pas atteint
+   (meilleur essai court de 10 s : p99 serveur 488 ms, seed 992011). Un prototype à trois
+   workers n'a pas amélioré la latence client à 5 000 événements/s et n'a pas été retenu.
 3. **Manifeste embarqué dans un objet unique par nœud, hash attendu dans `custody`.** Les comptes
    d'objets N1/N2/N3 restent égaux pour l'épreuve F, sans second objet à répliquer. Le
    vérificateur ne fait jamais confiance au SHA affiché à côté de l'objet N1 : lors de l'essai C,
@@ -135,10 +144,15 @@ Douze services, aucun service supplémentaire, seuls `gateway` (API) et `grafana
 ## Limites connues
 
 - **Performance.** L'objectif « 15 000 événements/s avec p99 ≤ 50 ms » n'est pas atteint sur le
-  poste de développement : le débit soutenu observé est d'environ 7 000 à 7 700 événements/s et
-  le p99 reste autour de 3 s. Tous les lots ont été acceptés (`202`), sans `500` ni perte, mais
-  le temps d'enregistrement serveur et la latence client dépassent la cible. Ce point est
-  documenté tel quel, sans revendication inverse.
+  poste de développement : l'essai A soutenu de 60 s (1 800 lots, seed fraîche 992017) a accepté
+  1 800/1 800 lots (`202`), sans `500` ni lot perdu, à **14 991 événements/s** soutenus, avec un
+  p50 serveur de **157 ms** et un p99 serveur de **985 ms** (client p50/p99 176/956 ms ; 362/1 800
+  requêtes ≤ 50 ms). Les essais courts de 10 s donnent un p99 serveur de 488 ms à 985 ms selon
+  les runs (variance notable ; meilleur : 488 ms). Le goulot est le writer Hot (occupé ~84–88 %
+  du temps) : coût et queues de `COPY` (p99 ~100–115 ms) et de `COMMIT` (p99 ~47–71 ms), alors
+  que la boucle d'événements de l'API n'ajoute qu'une latence de planification mesurée ≤ 46 ms
+  au p99. Le débit et la durabilité sont tenus, mais la latence p99 reste environ 10 à 20×
+  au-dessus de la cible. Ce point est documenté tel quel, sans revendication inverse.
 - **Ressources locales.** Docker Desktop utilise ici le stockage d'images containerd ; cAdvisor
   0.49.1 ne lit pas les métadonnées de couche par conteneur dans ce mode. Les tuiles CPU,
   mémoire, redémarrages et réseau de cAdvisor restent donc vides **localement**, alors que les
@@ -173,6 +187,10 @@ Bibliothèques ajoutées, embarquées sous forme de roues Linux dans `vendor/whe
 
 - FastAPI — MIT
 - Uvicorn — BSD-3-Clause
+- uvloop — MIT
+- httptools — MIT
+- orjson — Apache-2.0 ou MIT
+- zstandard — BSD-3-Clause
 - psycopg et psycopg-pool — LGPL-3.0
 - MinIO — Apache-2.0
 - cryptography — Apache-2.0 ou BSD-3-Clause

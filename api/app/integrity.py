@@ -25,13 +25,24 @@ from fastapi.responses import JSONResponse
 from .archive import archive_object_key, get_bytes, put_bytes, stat_etag
 from .config import NODES, Settings
 from .crypto import constant_time_eq
-from .db import audit, recompute_audit_chain, recompute_custody_chain
+from .db import (
+    audit,
+    recompute_audit_chain,
+    recompute_audit_tail,
+    recompute_custody_chain,
+    recompute_custody_tail,
+    verify_audit_rows,
+    verify_custody_rows,
+)
 from .metrics import metrics
 
 router = APIRouter()
 MAX_HEAD_SWEEP = 300
+MAX_HEAD_SWEEP_BUSY = 100
 MAX_FULL_QUIET = 300
 MAX_FULL_BUSY = 30
+MAX_TAIL_LINKS = 400
+FULL_CHAIN_EVERY_PASSES = 6  # ~60 s at the 10 s verifier interval
 
 
 def _now() -> datetime:
@@ -45,6 +56,7 @@ class IntegrityVerifier:
         self._lock: asyncio.Lock | None = None
         self.last_run: datetime | None = None
         self.last_summary: dict[str, Any] = {}
+        self._passes = 0
 
     def _lock_or_create(self) -> asyncio.Lock:
         if self._lock is None:
@@ -82,7 +94,8 @@ class IntegrityVerifier:
 
                 # Fast sweep: an ETag change schedules a full read immediately,
                 # even for an object outside the rotating candidate window.
-                for batch_id in await self._head_mismatches():
+                head_limit = MAX_HEAD_SWEEP_BUSY if busy else MAX_HEAD_SWEEP
+                for batch_id in await self._head_mismatches(head_limit):
                     if batch_id not in seen:
                         row = await self._row_for(batch_id)
                         if row:
@@ -97,7 +110,9 @@ class IntegrityVerifier:
                     elif result in ("incident_open", "incident_failed"):
                         incidents += 1
 
-                chain = await self._update_chains()
+                self._passes += 1
+                full_chain = force or (self._passes % FULL_CHAIN_EVERY_PASSES == 0)
+                chain = await self._update_chains(full=full_chain)
                 self.last_run = _now()
                 metrics.integrity_last_verification.set(time.time())
                 self.last_summary = {
@@ -176,7 +191,7 @@ class IntegrityVerifier:
         except Exception:  # noqa: BLE001
             return True
 
-    async def _head_mismatches(self) -> list[str]:
+    async def _head_mismatches(self, limit: int = MAX_HEAD_SWEEP) -> list[str]:
         if not self._n1_healthy():
             return []
         try:
@@ -188,7 +203,7 @@ class IntegrityVerifier:
                     "                WHERE j.batch_id = custody.batch_id AND j.node = 'n1' "
                     "                AND j.status <> 'done') "
                     "ORDER BY seq DESC LIMIT %s",
-                    (MAX_HEAD_SWEEP,),
+                    (max(1, int(limit)),),
                 )
                 rows = await cur.fetchall()
         except Exception:  # noqa: BLE001
@@ -390,16 +405,56 @@ class IntegrityVerifier:
         except Exception:  # noqa: BLE001
             pass
 
-    async def _update_chains(self) -> dict[str, bool]:
-        result = {"custody": False, "audit": False, "length": 0}
+    async def _update_chains(self, *, full: bool) -> dict[str, bool]:
+        """Verify the chains.
+
+        A full pass is O(chain length) and blocks the event loop for ~100 ms at
+        4 000 links; it runs every 60 s and at startup.  Between full passes a
+        contiguous tail of the last 400 links is checked, which is cheap and
+        catches any corruption of a recent link (the only kind a live trial can
+        create).  ``hk_chain_valid`` is only republished from a real full pass.
+        """
+        result = {"custody": False, "audit": False, "length": 0, "full": full}
         try:
             async with self.app.state.db.connection(timeout=4) as conn:
-                custody_ok, custody_len = await recompute_custody_chain(conn)
-                audit_ok, _ = await recompute_audit_chain(conn)
-            metrics.chain_valid.labels(chain="custody").set(1 if custody_ok else 0)
-            metrics.chain_valid.labels(chain="audit").set(1 if audit_ok else 0)
-            metrics.custody_chain_length.set(custody_len)
-            result.update({"custody": bool(custody_ok), "audit": bool(audit_ok), "length": int(custody_len)})
+                if full:
+                    cur = await conn.execute(
+                        "SELECT previous_hash, batch_id, payload_hash, merkle_root, created_at, "
+                        "source_module, pow_nonce, pow_difficulty, current_hash "
+                        "FROM custody ORDER BY seq ASC"
+                    )
+                    custody_rows = await cur.fetchall()
+                    cur = await conn.execute(
+                        "SELECT action, role, case_id, reason, result, details, previous_hash, current_hash "
+                        "FROM audit_log ORDER BY seq ASC"
+                    )
+                    audit_rows = await cur.fetchall()
+                    custody_ok, custody_len = await asyncio.to_thread(
+                        verify_custody_rows, custody_rows
+                    )
+                    audit_ok, _ = await asyncio.to_thread(verify_audit_rows, audit_rows)
+                    metrics.chain_valid.labels(chain="custody").set(1 if custody_ok else 0)
+                    metrics.chain_valid.labels(chain="audit").set(1 if audit_ok else 0)
+                    metrics.custody_chain_length.set(custody_len)
+                else:
+                    custody_ok, custody_len = await recompute_custody_tail(
+                        conn, MAX_TAIL_LINKS
+                    )
+                    audit_ok, _ = await recompute_audit_tail(conn, MAX_TAIL_LINKS)
+                    # A failed partial check is a real alert; recovery only
+                    # waits for the next full pass so a valid metric is never
+                    # published from a partial verification.
+                    if not custody_ok:
+                        metrics.chain_valid.labels(chain="custody").set(0)
+                    if not audit_ok:
+                        metrics.chain_valid.labels(chain="audit").set(0)
+            result.update(
+                {
+                    "custody": bool(custody_ok),
+                    "audit": bool(audit_ok),
+                    "length": int(custody_len),
+                }
+            )
         except Exception:  # noqa: BLE001
             metrics.chain_valid.labels(chain="custody").set(0)
             metrics.chain_valid.labels(chain="audit").set(0)

@@ -39,7 +39,6 @@ INTEGRITY_FULL_READS_PER_PASS = 40
 INTEGRITY_MAX_CANDIDATES = 2_000
 RETENTION_CLEANUP_SECONDS = 3_600
 
-
 def _env(name: str, default: str = "") -> str:
     return os.environ.get(name, default)
 
@@ -49,6 +48,16 @@ def _env_int(name: str, default: int) -> int:
         return int(os.environ.get(name, str(default)))
     except (TypeError, ValueError):
         return default
+
+
+# Group-commit tuning.  Larger groups amortise the commit/fsync but make every
+# request in the group wait for the whole transaction, which is visible in the
+# A-trial p99.  The defaults were chosen from the local 15k events/s trials; the
+# environment overrides exist so the jury machine can be profiled without a
+# rebuild (they are not needed for normal operation).
+WRITER_MAX_GROUP_BATCHES = _env_int("HK_WRITER_MAX_GROUP_BATCHES", 4)
+WRITER_MAX_GROUP_EVENTS = _env_int("HK_WRITER_MAX_GROUP_EVENTS", 2_000)
+WRITER_GROUP_DELAY_MS = _env_int("HK_WRITER_GROUP_DELAY_MS", 0)
 
 
 @dataclass(frozen=True)

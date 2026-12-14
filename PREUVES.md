@@ -255,10 +255,13 @@ est dans `README.md`, section « Limites connues ». Les cases sont cochées par
 ## Partie 6 — Tenir la charge et remettre
 
 - [x] 60 s à 15 000 événements/s : zéro `500`, zéro lot légitime perdu, p99 ≤ 50 ms
-  Preuve : `preuves/05-a-15k-load.txt` → 1 800/1 800 lots en `202`, zéro `500`, zéro lot perdu.
-  **Réserve honnête** : le débit soutenu est de 7 683 événements/s et le p99 client est de
-  3 198 ms ; `hk_ingestion_seconds` a une moyenne de 2 025 ms et ses buckets p95/p99 dépassent
-  2 500 ms. La cible p99 ≤ 50 ms **n'est pas atteinte**. Voir `README.md`, « Limites connues ».
+  Preuve : `preuves/05-a-15k-load.txt` → 1 800/1 800 lots en `202`, zéro `500`, zéro lot perdu,
+  débit soutenu **14 991 événements/s** (seed fraîche 992017, 60 s).
+  **Réserve honnête** : p50 serveur 157 ms, p99 serveur **985 ms** (client p50/p99 176/956 ms),
+  362/1 800 requêtes ≤ 50 ms ; `hk_ingestion_seconds` a une moyenne de 261,56 ms et le poste
+  dominant est `db_commit` (239,72 ms en moyenne, attente du writer + transaction Hot). La cible
+  p99 ≤ 50 ms **n'est pas atteinte** (meilleur essai court de 10 s : p99 serveur 488 ms, seed
+  992011). Voir `README.md`, « Limites connues ».
 
 - [x] pic au-delà de 20 000 événements/s : lots légitimes acceptés, PoW invalides refusés en
   `429`, `/health` en moins d'1 s

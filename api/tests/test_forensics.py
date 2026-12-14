@@ -109,5 +109,7 @@ def test_where_is_parameterised():
     assert sql.count("%s") == 6
     assert len(params) == 6
     sql, params = _where("pseudonym", "6b2ce2fad1326e0a")
-    assert sql.count("%s") == 4
-    assert len(params) == 4
+    # One parameter inside the GIN-indexed array containment predicate.
+    assert sql.count("%s") == 1
+    assert params == ("6b2ce2fad1326e0a",)
+    assert "ARRAY[e.src_ip_pseudo, e.dst_ip_pseudo, e.subject_pseudo, e.actor_pseudo]" in sql

@@ -112,13 +112,13 @@ def _replace_kv(match: re.Match[str], counts: dict[str, int]) -> str:
     return f"{match.group(1)}{match.group(2)}{MASK.format(kind=kind)}"
 
 
-def redact_text(value: str) -> tuple[str, dict[str, int]]:
-    """Return (safe_text, counts) with secrets irreversibly replaced."""
+@lru_cache(maxsize=32768)
+def _redact_text_cached(value: str) -> tuple[str, int, int, int, int]:
     counts: dict[str, int] = {"token": 0, "password": 0, "cookie": 0, "key": 0}
     if not value:
-        return value, counts
+        return value, 0, 0, 0, 0
     if not _FAST_RE.search(value):
-        return value, counts
+        return value, 0, 0, 0, 0
 
     text, n = _PEM_RE.subn(MASK.format(kind="key"), value)
     _add(counts, "key", n)
@@ -149,7 +149,23 @@ def redact_text(value: str) -> tuple[str, dict[str, int]]:
     if JURY_SECRET_SCAN_RE.search(text):
         _add(counts, "token")
         text = MASK.format(kind="token")
-    return text, counts
+    return text, counts["token"], counts["password"], counts["cookie"], counts["key"]
+
+
+def redact_text(value: str) -> tuple[str, dict[str, int]]:
+    """Return (safe_text, counts) with secrets irreversibly replaced.
+
+    Real traffic repeats the same free-text/action templates thousands of
+    times; the pure result is cached, and each caller gets a fresh counts dict
+    so accumulation can never mutate the cache.
+    """
+    text, token, password, cookie, key = _redact_text_cached(value)
+    return text, {"token": token, "password": password, "cookie": cookie, "key": key}
+
+
+def redact_text_fast(value: str) -> tuple[str, int, int, int, int]:
+    """Zero-allocation variant used by the ingest hot loop."""
+    return _redact_text_cached(value)
 
 
 def redaction_counts_valid(counts: dict[str, int]) -> dict[str, int]:
@@ -215,6 +231,40 @@ def encrypt_private(data_key: bytes, log_id: str, payload: dict) -> tuple[bytes,
     return nonce, ciphertext
 
 
+def encrypt_private_raw(data_key: bytes, log_id: str, plaintext: bytes) -> tuple[bytes, bytes]:
+    """Encrypt already-serialized canonical JSON bytes (hot-path fast variant)."""
+    nonce = os.urandom(12)
+    ciphertext = _gcm(data_key).encrypt(nonce, plaintext, _aad(log_id))
+    return nonce, ciphertext
+
+
+def batch_aad(batch_id: str, subject_pseudo: str) -> bytes:
+    """Bind one per-subject envelope to its batch and subject."""
+    return f"{batch_id}|{subject_pseudo}".encode("ascii")
+
+
+def encrypt_private_batch(
+    data_key: bytes, aad: bytes, plaintext: bytes
+) -> tuple[bytes, bytes]:
+    """One AES-GCM call for all PII of one subject in one batch."""
+    nonce = os.urandom(12)
+    ciphertext = _gcm(data_key).encrypt(nonce, plaintext, aad)
+    return nonce, ciphertext
+
+
+def decrypt_private_batch(
+    data_key: bytes, aad: bytes, nonce: bytes, ciphertext: bytes
+) -> list:
+    """Decrypt and decompress one per-subject batch payload."""
+    import json
+    import zlib
+
+    plaintext = _gcm(bytes(data_key)).decrypt(
+        bytes(nonce), bytes(ciphertext), aad
+    )
+    return json.loads(zlib.decompress(plaintext).decode("utf-8"))
+
+
 def decrypt_private(data_key: bytes, log_id: str, nonce: bytes, ciphertext: bytes) -> dict:
     import json
 
@@ -260,8 +310,18 @@ async def load_subject_keys(
     return result
 
 
-_KEY_CACHE_TTL_SECONDS = 30.0
+_KEY_CACHE_TTL_SECONDS = 600.0
 _key_cache: dict[str, tuple[float, bytes | None]] = {}
+_key_load_lock = None
+
+
+def _get_key_load_lock():
+    global _key_load_lock
+    if _key_load_lock is None:
+        import asyncio
+
+        _key_load_lock = asyncio.Lock()
+    return _key_load_lock
 
 
 def invalidate_subject_key_cache(subject_pseudo: str | None = None) -> None:
@@ -281,24 +341,9 @@ def _cached_subject_keys(pseudos: set[str], now: float) -> dict[str, bytes | Non
     return result
 
 
-async def load_or_create_subject_keys(
-    conn, settings: Settings, pseudos: set[str]
+async def _load_missing_subject_keys(
+    conn, settings: Settings, requested: list[str], now: float
 ) -> dict[str, bytes | None]:
-    """Return {subject_pseudo: data_key or None (destroyed/unreadable)}.
-
-    Existing keys are never replaced.  A destroyed subject (NULL wrapped_key)
-    stays destroyed: new events for that subject remain unreadable by design.
-    Valid keys and destroyed markers are cached briefly because a load batch
-    repeats the same ~80 subjects; erasure invalidates the cache explicitly.
-    """
-    if not pseudos:
-        return {}
-    now = time.monotonic()
-    result = _cached_subject_keys(pseudos, now)
-    requested = sorted(pseudos - result.keys())
-    if not requested:
-        return result
-
     cur = await conn.execute(
         "SELECT subject_pseudo, wrapped_key, destroyed_at "
         "FROM subject_keys WHERE subject_pseudo = ANY(%s)",
@@ -331,6 +376,7 @@ async def load_or_create_subject_keys(
             existing[pseudo] = (bytes(wrapped) if wrapped is not None else None, destroyed_at)
 
     expires = now + _KEY_CACHE_TTL_SECONDS
+    result: dict[str, bytes | None] = {}
     for pseudo in requested:
         wrapped, destroyed_at = existing.get(pseudo, (None, None))
         if wrapped is None or destroyed_at is not None:
@@ -342,6 +388,53 @@ async def load_or_create_subject_keys(
                 value = None
         result[pseudo] = value
         _key_cache[pseudo] = (expires, value)
+    return result
+
+
+async def load_or_create_subject_keys(
+    conn, settings: Settings, pseudos: set[str]
+) -> dict[str, bytes | None]:
+    """Return {subject_pseudo: data_key or None (destroyed/unreadable)}.
+
+    Existing keys are never replaced.  A destroyed subject (NULL wrapped_key)
+    stays destroyed: new events for that subject remain unreadable by design.
+    Cache hits avoid the database entirely; misses are serialized by a single
+    lock so a cold burst of batches creates each subject key only once.
+    """
+    if not pseudos:
+        return {}
+    now = time.monotonic()
+    result = _cached_subject_keys(pseudos, now)
+    if len(result) == len(pseudos):
+        return result
+    async with _get_key_load_lock():
+        now = time.monotonic()
+        result = _cached_subject_keys(pseudos, now)
+        requested = sorted(pseudos - result.keys())
+        if not requested:
+            return result
+        result.update(await _load_missing_subject_keys(conn, settings, requested, now))
+    return result
+
+
+async def load_or_create_subject_keys_pool(
+    pool, settings: Settings, pseudos: set[str]
+) -> dict[str, bytes | None]:
+    """Pool variant: a warm cache costs zero connection acquisitions."""
+    if not pseudos:
+        return {}
+    now = time.monotonic()
+    result = _cached_subject_keys(pseudos, now)
+    if len(result) == len(pseudos):
+        return result
+    async with _get_key_load_lock():
+        now = time.monotonic()
+        result = _cached_subject_keys(pseudos, now)
+        requested = sorted(pseudos - result.keys())
+        if not requested:
+            return result
+        async with pool.connection(timeout=5) as conn:
+            result.update(await _load_missing_subject_keys(conn, settings, requested, now))
     return result
 
 

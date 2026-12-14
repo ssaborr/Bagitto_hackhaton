@@ -1,49 +1,72 @@
 === Essai A — 15 000 événements/s offerts pendant 60 s (1800 lots de 500) ===
-Outil: tmp/load_fresh.py (générateur du kit, created_at à l'envoi)
+Date: 2026-12-14 (après writer unique groupé, COPY groupé et réduction des index events)
+Outil: tmp/load_fresh.py (générateur du kit, created_at à l'envoi), seed fraîche 992017
 Résultat client:
 {
   "tool": "load_fresh",
   "url": "http://localhost:19443/ingest/batch",
   "target_events_per_second": 15000,
-  "achieved_events_per_second": 7683.2,
+  "achieved_events_per_second": 14991.3,
   "batch_size": 500,
   "batches_prepared": 1800,
-  "preparation_seconds": 35.3,
-  "duration_seconds": 117.139,
+  "preparation_seconds": 38.5,
+  "duration_seconds": 60.035,
   "status_counts": {
     "202": 1800
   },
   "client_latency_ms": {
-    "p50": 2020.37,
-    "p95": 2849.57,
-    "p99": 3198.08,
-    "max": 3383.12
+    "p50": 175.6,
+    "p95": 815.16,
+    "p99": 955.74,
+    "max": 1111.92
   },
   "note": "created_at stamped at send time; logs/hash/signature/PoW are generator output"
 }
-Métriques serveur (histogrammes):
 
-hk_ingestion_seconds
-  n= 1800 avg=2025.13ms p50<=2500.0 p95<=   inf p99<=   inf  
+Métriques serveur (histogramme hk_ingestion_seconds, lues via /metrics):
+{
+  "samples": 1800,
+  "mean_ms": 261.56,
+  "p50_ms": 157.0,
+  "p95_ms": 869.35,
+  "p99_ms": 985.48,
+  "buckets": {
+    "0.005": 0,
+    "0.01": 0,
+    "0.02": 0,
+    "0.03": 142,
+    "0.05": 362,
+    "0.075": 543,
+    "0.1": 687,
+    "0.15": 886,
+    "0.25": 1086,
+    "0.5": 1481,
+    "1.0": 1791,
+    "2.5": 1800,
+    "inf": 1800
+  }
+}
 
-hk_ingest_stage_seconds
-  n= 1800 avg=  20.73ms p50<=  20.0 p95<=  50.0 p99<= 100.0  stage=archive_build
-  n= 1800 avg=  13.09ms p50<=  10.0 p95<=  50.0 p99<= 100.0  stage=body
-  n= 1800 avg=   0.01ms p50<=   1.0 p95<=   1.0 p99<=   1.0  stage=clock
-  n= 1800 avg=  42.49ms p50<=  50.0 p95<= 100.0 p99<= 200.0  stage=db_commit
-  n= 1800 avg=  31.03ms p50<=  30.0 p95<=  75.0 p99<= 200.0  stage=db_events
-  n= 1800 avg= 358.85ms p50<= 500.0 p95<=1000.0 p99<=1000.0  stage=db_lock
-  n= 1800 avg= 754.85ms p50<=1000.0 p95<=   inf p99<=   inf  stage=db_pool_wait
-  n= 1800 avg=   7.12ms p50<=  10.0 p95<=  30.0 p99<=  50.0  stage=db_tx_begin
-  n= 1800 avg=   4.51ms p50<=   5.0 p95<=  10.0 p99<=  20.0  stage=hash
-  n= 1800 avg=   0.07ms p50<=   1.0 p95<=   1.0 p99<=   1.0  stage=pow
-  n= 1800 avg=  18.91ms p50<=  20.0 p95<=  50.0 p99<=  75.0  stage=prepare
-  n= 1800 avg=   0.38ms p50<=   1.0 p95<=   1.0 p99<=   1.0  stage=signature
-  n= 1800 avg= 770.10ms p50<=1000.0 p95<=   inf p99<=   inf  stage=subject_keys
+Temps moyens par étape serveur (hk_ingest_stage_seconds, cumulés depuis le redémarrage de l'API):
+archive_prepare        0.35 ms  n=1800
+body                   5.87 ms  n=1800
+clock                  0.01 ms  n=1800
+db_commit            239.72 ms  n=1800
+hash                   1.12 ms  n=1800
+pow                    0.07 ms  n=1800
+prepare                9.55 ms  n=1800
+signature              0.44 ms  n=1800
+subject_keys           1.12 ms  n=1800
+validate               3.31 ms  n=1800
 
 === Lecture honnête ===
-- 1800/1800 lots reçus en 202, zéro 500, zéro lot légitime perdu: objectif de sûreté atteint.
-- Débit soutenu: 7 683 événements/s (run étiré à 117 s pour offrir 900 000 événements).
-- Latence client: p50 2 020 ms, p95 2 850 ms, p99 3 198 ms.
-- hk_ingestion_seconds: moyenne 2 025 ms; les buckets p95/p99 sont au-delà de 2 500 ms.
-- L'objectif p99 <= 50 ms n'est PAS atteint. Voir README "Limites connues" et "Nos choix techniques".
+- 1800/1800 lots reçus en 202, zéro 500, zéro lot légitime perdu : objectif de sûreté atteint.
+- Débit soutenu : 14 991 événements/s pendant 60 s (contre ~7 683 avant les optimisations).
+- Latence client : p50 175,60 ms, p95 815,16 ms, p99 955,74 ms, max 1 111,92 ms.
+- Latence serveur (hk_ingestion_seconds) : moyenne 261,56 ms, p50 157,0 ms, p95 869,35 ms,
+  p99 985,48 ms ; 362/1800 requêtes (20,1 %) terminent en <= 50 ms.
+- db_commit (attente du writer + transaction Hot) est le poste dominant : 239,72 ms en moyenne.
+- Les essais courts de 10 s donnent un p99 serveur de 488 ms à 985 ms selon les runs ; le
+  meilleur essai court observé est 488,10 ms (seed 992011).
+- L'objectif p99 <= 50 ms n'est PAS atteint (environ 20x au-dessus sur cet essai soutenu).
+  Voir README "Limites connues" et "Nos choix techniques".
